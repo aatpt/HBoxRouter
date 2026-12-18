@@ -129,7 +129,7 @@ object VlessParser {
 
         val inbounds = JSONArray()
 
-        // 1. Transparent TCP redirect inbound (38+ Mbps proven fast path)
+        // 1. Transparent TCP redirect inbound (proven 38+ Mbps fast path)
         val redirIn = JSONObject()
             .put("tag", "redir-in")
             .put("port", 12345)
@@ -158,7 +158,7 @@ object VlessParser {
             )
         inbounds.put(dnsIn)
 
-        // 3. Local SOCKS5 inbound with FULL UDP enabled (for tun2socks gaming tunnel: PUBG / CoD / Voice)
+        // 3. Local SOCKS5 inbound with FULL UDP enabled (for tun2socks gaming tunnel)
         val socksIn = JSONObject()
             .put("tag", "socks-in")
             .put("port", 10808)
@@ -171,7 +171,7 @@ object VlessParser {
             )
         inbounds.put(socksIn)
 
-        // 4. Optional native TPROXY UDP inbound (if TV Box kernel supports xt_TPROXY)
+        // 4. Optional TPROXY UDP inbound (fallback only if tun2socks cannot open /dev/tun)
         if (enableUdpTproxy) {
             val tproxyUdpIn = JSONObject()
                 .put("tag", "tproxy-udp-in")
@@ -204,7 +204,6 @@ object VlessParser {
             .put("port", p.port)
             .put("users", JSONArray().put(userObj))
 
-        // NO sockopt.mark so Android netd never hits 32000 unreachable!
         val streamSettings = JSONObject()
             .put("network", p.type)
             .put("security", p.security)

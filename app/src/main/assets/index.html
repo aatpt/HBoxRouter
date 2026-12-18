@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>H-Box Router LAN v2.3</title>
+<title>H-Box Router LAN v2.4</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
   body {
@@ -17,6 +17,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
     background: rgba(15, 32, 68, 0.62);
     border: 1px solid rgba(56, 189, 248, 0.25);
     border-radius: 16px;
@@ -34,6 +35,7 @@
   .dot.on { background: #10b981; box-shadow: 0 0 14px #10b981; }
   .brand h1 { font-size: 19px; font-weight: 800; letter-spacing: 0.4px; }
   .brand small { color: #93c5fd; font-size: 12px; display: block; margin-top: 2px; }
+  .top-actions { display: flex; align-items: center; gap: 8px; }
   .status-pill {
     padding: 6px 13px; border-radius: 999px; font-weight: 700; font-size: 12px;
     border: 1px solid rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.16); color: #fca5a5;
@@ -150,7 +152,7 @@
     border-color: rgba(148, 163, 184, 0.35);
   }
   .btn-mini {
-    padding: 4px 9px; font-size: 11.5px; border-radius: 8px;
+    padding: 5px 10px; font-size: 11.5px; border-radius: 8px;
     background: rgba(30, 41, 59, 0.9); border-color: rgba(148, 163, 184, 0.4);
   }
 
@@ -178,11 +180,15 @@
   <div class="brand">
     <div id="statusDot" class="dot"></div>
     <div>
-      <h1>H-Box Router <span style="color:#38bdf8">LAN v2.3 Gaming</span></h1>
-      <small>دعم ببجي والألعاب (UDP) • تشغيل ذاتي مضمون بدون شاشة • LAN (eth0) • TTL 67</small>
+      <h1>H-Box Router <span style="color:#38bdf8">LAN v2.4</span></h1>
+      <small>إقلاع كواجهة رئيسية بدون شاشة • نفق ألعاب معزول (hbox0) • LAN (eth0) • TTL 67</small>
     </div>
   </div>
-  <div id="statusPill" class="status-pill">متوقف</div>
+  <div class="top-actions">
+    <button class="btn-mini" onclick="HBox.openTvSettings()">⚙ إعدادات البوكس</button>
+    <button class="btn-mini" onclick="HBox.restoreLauncher()">🏠 اللانشر الأصلي</button>
+    <div id="statusPill" class="status-pill">متوقف</div>
+  </div>
 </div>
 
 <div class="grid">
@@ -210,7 +216,7 @@
     </div>
 
     <button class="switch-row" onclick="toggleSwitch('gameUdp')">
-      <span>🎮 تفعيل نفق الألعاب UDP (ببجي والمكالمات)</span>
+      <span>🎮 نفق الألعاب UDP المعزول (ببجي والمكالمات)</span>
       <div id="sw_gameUdp" class="toggle on"></div>
     </button>
 
@@ -220,7 +226,7 @@
     </button>
 
     <button class="switch-row" onclick="toggleSwitch('autoBoot')">
-      <span>🚀 تشغيل ذاتي مضمون بدون شاشة عند الإقلاع</span>
+      <span>🚀 وضع الراوتر الدائم (إقلاع تلقائي بدون شاشة)</span>
       <div id="sw_autoBoot" class="toggle on"></div>
     </button>
 
@@ -269,11 +275,11 @@
     <div class="card-title">
       <span>السجل المباشر</span>
       <div style="display:flex; gap:6px;">
-        <button class="btn-mini" onclick="HBox.testInternetNow()">🌐 فحص النت</button>
+        <button class="btn-mini" onclick="HBox.testInternetNow()">🌐 فحص النت والـ UDP</button>
         <button class="btn-mini" onclick="clearLog()">مسح</button>
       </div>
     </div>
-    <div id="logBox" class="log-box">جاهز للعمل عبر الـ LAN مع نفق الألعاب UDP والتشغيل الذاتي v2.3...</div>
+    <div id="logBox" class="log-box">جاهز للعمل — النسخة v2.4 (إصلاح نفق الألعاب + الإقلاع كواجهة رئيسية)...</div>
     <div class="hint">التنقل بالأسهم بالريموت • زر OK للتفعيل</div>
   </div>
 </div>

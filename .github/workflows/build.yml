@@ -1,4 +1,4 @@
-name: Build HBoxRouter LAN v2.3 APK
+name: Build HBoxRouter LAN v2.4 APK
 
 on:
   push:
@@ -121,10 +121,10 @@ jobs:
       - name: Prepare APK
         run: |
           ls -lh app/build/outputs/apk/debug/app-debug.apk
-          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-LAN-v2.3.apk
+          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-LAN-v2.4.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HBoxRouter-LAN-v2.3-APK
-          path: HBoxRouter-LAN-v2.3.apk
+          name: HBoxRouter-LAN-v2.4-APK
+          path: HBoxRouter-LAN-v2.4.apk

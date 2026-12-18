@@ -33,6 +33,10 @@ class RouterService : Service() {
         @Volatile
         var currentState: String = "stopped"
 
+        // Resets to false automatically on every TV Box reboot!
+        @Volatile
+        var userStoppedManually: Boolean = false
+
         @Volatile
         var onLogListener: ((String) -> Unit)? = null
 
@@ -99,6 +103,7 @@ class RouterService : Service() {
         val action = intent?.action ?: ACTION_START
         when (action) {
             ACTION_STOP -> {
+                userStoppedManually = true
                 watchdogJob?.cancel()
                 watchdogJob = null
                 scope.launch {
@@ -111,18 +116,21 @@ class RouterService : Service() {
             }
 
             ACTION_RESTART -> {
+                userStoppedManually = false
                 startForeground(NOTIF_ID, buildNotification("جاري إعادة تشغيل الراوتر..."))
                 acquireWakeLock()
                 launchWatchdog(initialBootDelayMs = 0L, forceRestart = true)
             }
 
             ACTION_BOOT_START -> {
+                userStoppedManually = false
                 startForeground(NOTIF_ID, buildNotification("تشغيل تلقائي بعد الإقلاع... بانتظار الـ LAN"))
                 acquireWakeLock()
-                launchWatchdog(initialBootDelayMs = 8_000L, forceRestart = false)
+                launchWatchdog(initialBootDelayMs = 6_000L, forceRestart = false)
             }
 
             else -> {
+                userStoppedManually = false
                 startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر HBox (LAN)..."))
                 acquireWakeLock()
                 launchWatchdog(initialBootDelayMs = 0L, forceRestart = false)

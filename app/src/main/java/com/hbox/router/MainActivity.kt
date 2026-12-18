@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -58,14 +59,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (intent?.getBooleanExtra("autostart", false) == true && RouterService.currentState == "stopped") {
-            RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)
-        }
+        // UNSTOPPABLE HEADLESS BOOT:
+        // When Android powers on and opens HBoxRouter as the default HOME launcher (or user opens it),
+        // it AUTOMATICALLY starts the router + Watchdog immediately unless user manually pressed Stop!
+        triggerAutoStartIfNeeded("HomeLaunch")
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        if (intent?.getBooleanExtra("autostart", false) == true && RouterService.currentState == "stopped") {
+        triggerAutoStartIfNeeded("HomeIntent")
+    }
+
+    private fun triggerAutoStartIfNeeded(source: String) {
+        if (Prefs.getAutoBoot(this) && RouterService.currentState == "stopped" && !RouterService.userStoppedManually) {
+            ioScope.launch { RootEngine.recordBootTrace(source) }
             RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)
         }
     }
@@ -128,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                 Prefs.setVpnMode(this@MainActivity, o.optString("vpnMode", "vless"))
                 Prefs.setVlessUri(this@MainActivity, o.optString("vlessUri", ""))
                 ioScope.launch {
-                    RootEngine.installAutoStartPersistence(this@MainActivity, autoBoot) { }
+                    RootEngine.installAutoStartPersistence(this@MainActivity, autoBoot) { RouterService.appendLog(it) }
                 }
             } catch (_: Exception) {
             }
@@ -152,6 +159,34 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun openTvSettings() {
+            runOnUiThread {
+                try {
+                    startActivity(Intent(Settings.ACTION_SETTINGS))
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun restoreLauncher() {
+            Prefs.setAutoBoot(this@MainActivity, false)
+            ioScope.launch {
+                RootEngine.restoreOriginalLauncher(this@MainActivity) { RouterService.appendLog(it) }
+                runOnUiThread {
+                    try {
+                        val home = Intent(Intent.ACTION_MAIN).apply {
+                            addCategory(Intent.CATEGORY_HOME)
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        startActivity(home)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun applyTtlNow(ttl: Int) {
             Prefs.setTtl(this@MainActivity, ttl)
             ioScope.launch {
@@ -170,7 +205,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun testInternetNow() {
             ioScope.launch {
-                RouterService.appendLog("🌐 جاري فحص اتصال الإنترنت ونفق الألعاب...")
+                RouterService.appendLog("🌐 جاري فحص الإنترنت (TCP) ونفق الألعاب (UDP)...")
                 RootEngine.testInternet(this@MainActivity) { RouterService.appendLog(it) }
             }
         }

@@ -7,7 +7,7 @@ class AutoStartAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        if (Prefs.getAutoBoot(this) && RouterService.currentState == "stopped") {
+        if (Prefs.getAutoBoot(this) && RouterService.currentState == "stopped" && !RouterService.userStoppedManually) {
             Thread { RootEngine.recordBootTrace("AccessibilityService") }.start()
             try {
                 RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)
@@ -17,7 +17,6 @@ class AutoStartAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally empty - used purely as a system-guaranteed headless boot trigger
     }
 
     override fun onInterrupt() {

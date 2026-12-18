@@ -5,7 +5,7 @@ import android.app.job.JobService
 
 class BootJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
-        if (Prefs.getAutoBoot(this) && RouterService.currentState == "stopped") {
+        if (Prefs.getAutoBoot(this) && RouterService.currentState == "stopped" && !RouterService.userStoppedManually) {
             Thread { RootEngine.recordBootTrace("BootJobService") }.start()
             try {
                 RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)

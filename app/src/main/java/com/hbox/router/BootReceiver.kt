@@ -27,7 +27,6 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 val launch = Intent(context, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    putExtra("autostart", true)
                 }
                 context.startActivity(launch)
             } catch (_: Exception) {
