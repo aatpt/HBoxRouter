@@ -1,41 +1,36 @@
 package com.hbox.router
 
 import android.content.Context
-import android.content.SharedPreferences
 
-class Prefs(context: Context) {
-    private val sp: SharedPreferences =
-        context.getSharedPreferences("hbox_router_prefs", Context.MODE_PRIVATE)
+object Prefs {
+    private const val NAME = "hbox_router_lan_prefs"
 
-    var ttlValue: Int
-        get() = sp.getInt("ttl_value", 67)
-        set(v) = sp.edit().putInt("ttl_value", v).apply()
+    private const val DEFAULT_VLESS =
+        "vless://a4a36e94-32bf-4b6d-b01c-6fae4b404c6e@uuk.iraqco.online:80?encryption=none&host=www.waze.com&path=%2F&security=none&type=ws#Waze-80"
 
-    var hotspotSsid: String
-        get() = sp.getString("hotspot_ssid", "HBox-WiFi") ?: "HBox-WiFi"
-        set(v) = sp.edit().putString("hotspot_ssid", v).apply()
+    private fun sp(ctx: Context) = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
-    var hotspotPass: String
-        get() = sp.getString("hotspot_pass", "12345678") ?: "12345678"
-        set(v) = sp.edit().putString("hotspot_pass", v).apply()
+    fun getSsid(ctx: Context): String = sp(ctx).getString("ssid", "HBox-WiFi") ?: "HBox-WiFi"
+    fun setSsid(ctx: Context, v: String) = sp(ctx).edit().putString("ssid", v.ifBlank { "HBox-WiFi" }).apply()
 
-    var vlessUri: String
-        get() = sp.getString("vless_uri", "") ?: ""
-        set(v) = sp.edit().putString("vless_uri", v).apply()
+    fun getPassword(ctx: Context): String = sp(ctx).getString("password", "12345678") ?: "12345678"
+    fun setPassword(ctx: Context, v: String) = sp(ctx).edit().putString("password", if (v.length >= 8) v else "12345678").apply()
 
-    var vpnMode: String
-        get() = sp.getString("vpn_mode", "xray") ?: "xray"
-        set(v) = sp.edit().putString("vpn_mode", v).apply()
+    fun getTtl(ctx: Context): Int = sp(ctx).getInt("ttl", 67)
+    fun setTtl(ctx: Context, v: Int) = sp(ctx).edit().putInt("ttl", v.coerceIn(1, 255)).apply()
 
-    var autoStartBoot: Boolean
-        get() = sp.getBoolean("auto_start_boot", false)
-        set(v) = sp.edit().putBoolean("auto_start_boot", v).apply()
+    fun getAutoLan(ctx: Context): Boolean = sp(ctx).getBoolean("auto_lan", true)
+    fun setAutoLan(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("auto_lan", v).apply()
 
-    var autoUsbPull: Boolean
-        get() = sp.getBoolean("auto_usb_pull", true)
-        set(v) = sp.edit().putBoolean("auto_usb_pull", v).apply()
+    fun getAutoBoot(ctx: Context): Boolean = sp(ctx).getBoolean("auto_boot", true)
+    fun setAutoBoot(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("auto_boot", v).apply()
 
-    var autoTtlOnOpen: Boolean
-        get() = sp.getBoolean("auto_ttl_on_open", true)
-        set(v) = sp.edit().putBoolean("auto_ttl_on_open", v).apply()
+    fun getVpnMode(ctx: Context): String = sp(ctx).getString("vpn_mode", "vless") ?: "vless"
+    fun setVpnMode(ctx: Context, v: String) = sp(ctx).edit().putString("vpn_mode", v).apply()
+
+    fun getVlessUri(ctx: Context): String = sp(ctx).getString("vless_uri", DEFAULT_VLESS) ?: DEFAULT_VLESS
+    fun setVlessUri(ctx: Context, v: String) = sp(ctx).edit().putString("vless_uri", v.trim()).apply()
+
+    fun isRunning(ctx: Context): Boolean = sp(ctx).getBoolean("is_running", false)
+    fun setRunning(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("is_running", v).apply()
 }

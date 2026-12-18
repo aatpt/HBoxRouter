@@ -7,16 +7,14 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class RouterService : Service() {
@@ -24,16 +22,34 @@ class RouterService : Service() {
     companion object {
         const val ACTION_START = "com.hbox.router.START"
         const val ACTION_STOP = "com.hbox.router.STOP"
-        const val CHANNEL_ID = "hbox_router_channel"
-        const val NOTIF_ID = 6701
+        private const val CHANNEL_ID = "hbox_router_channel"
+        private const val NOTIF_ID = 6701
 
         @Volatile
-        var isRunning: Boolean = false
+        var onLogListener: ((String) -> Unit)? = null
 
         @Volatile
-        var lastLog: String = "جاهز للتشغيل"
+        var onStateListener: ((Boolean) -> Unit)? = null
 
-        var onLogUpdated: ((String, Boolean) -> Unit)? = null
+        private val logBuffer = mutableListOf<String>()
+
+        fun appendLog(msg: String) {
+            synchronized(logBuffer) {
+                logBuffer.add(msg)
+                if (logBuffer.size > 150) {
+                    logBuffer.removeAt(0)
+                }
+            }
+            onLogListener?.invoke(msg)
+        }
+
+        fun getLogsSnapshot(): String = synchronized(logBuffer) {
+            logBuffer.joinToString("\n")
+        }
+
+        fun clearLogs() = synchronized(logBuffer) {
+            logBuffer.clear()
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -43,109 +59,48 @@ class RouterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        createChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopRouter()
-                return START_NOT_STICKY
+                scope.launch {
+                    RootEngine.stopRouter { appendLog(it) }
+                    Prefs.setRunning(this@RouterService, false)
+                    onStateListener?.invoke(false)
+                    releaseWakeLock()
+                    ServiceCompat.stopForeground(this@RouterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
             else -> {
-                startInForeground("جاري تشغيل راوتر التي في بوكس...")
+                startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر HBox (LAN)..."))
                 acquireWakeLock()
-                startRouterPipeline(intent?.getBooleanExtra("from_boot", false) == true)
-                return START_STICKY
-            }
-        }
-    }
-
-    private fun startRouterPipeline(fromBoot: Boolean) {
-        scope.launch {
-            val prefs = Prefs(applicationContext)
-            val logs = StringBuilder()
-
-            fun push(line: String, running: Boolean = true) {
-                logs.appendLine(line)
-                lastLog = logs.toString().trim()
-                onLogUpdated?.invoke(lastLog, running)
-            }
-
-            if (fromBoot) {
-                push("⏳ إقلاع تلقائي: انتظار استقرار الشبكة والـ USB (10 ثوانٍ)...")
-                delay(10_000)
-            }
-
-            if (!RootEngine.hasRoot()) {
-                isRunning = false
-                push("✗ خطأ: التطبيق لم يحصل على صلاحية الروت (Root)!", false)
-                stopSelf()
-                return@launch
-            }
-
-            push(RootEngine.applyTtl(prefs.ttlValue))
-
-            var wanIface = "eth0"
-            if (prefs.autoUsbPull) {
-                val (detected, usbLog) = RootEngine.pullUsbInternet()
-                push(usbLog)
-                if (detected != null) wanIface = detected
-            }
-
-            val (apIface, apLog) = RootEngine.startHotspot(prefs.hotspotSsid, prefs.hotspotPass)
-            push(apLog)
-
-            push(RootEngine.setupNatForwarding(wanIface, apIface))
-
-            when (prefs.vpnMode) {
-                "xray" -> {
-                    if (prefs.vlessUri.isNotBlank()) {
-                        val vpnLog = RootEngine.startXrayTransparent(applicationContext, prefs.vlessUri, apIface)
-                        push(vpnLog)
+                scope.launch {
+                    val ok = RootEngine.startRouter(this@RouterService) { appendLog(it) }
+                    Prefs.setRunning(this@RouterService, ok)
+                    onStateListener?.invoke(ok)
+                    if (ok) {
+                        val ssid = Prefs.getSsid(this@RouterService)
+                        val ttl = Prefs.getTtl(this@RouterService)
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(NOTIF_ID, buildNotification("يعمل 24/7 • $ssid • TTL $ttl"))
                     } else {
-                        push("⚠ وضع VLESS مفعل لكن لم يتم إدخال رابط vless:// أو ملف .hbox (البث يعمل بالنت المباشر)")
+                        releaseWakeLock()
+                        ServiceCompat.stopForeground(this@RouterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        stopSelf()
                     }
                 }
-                "tun0" -> {
-                    push(RootEngine.shareExternalTun0(apIface))
-                }
-                else -> {
-                    push("ℹ البث المباشر بدون VPN داخلي (TTL + USB + Hotspot)")
-                }
             }
-
-            isRunning = true
-            push("✅ الراوتر يعمل الآن 24/7 — الشبكة: ${prefs.hotspotSsid} | TTL: ${prefs.ttlValue}", true)
-            updateNotification("شغّال 24/7 | ${prefs.hotspotSsid} | TTL ${prefs.ttlValue}")
         }
-    }
-
-    private fun stopRouter() {
-        scope.launch {
-            RootEngine.stopXrayAndRules()
-            RootEngine.stopHotspot()
-            isRunning = false
-            lastLog = "⏹ تم إيقاف الراوتر والبث والـ VPN بنجاح."
-            onLogUpdated?.invoke(lastLog, false)
-            releaseWakeLock()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-            stopSelf()
-        }
+        return START_STICKY
     }
 
     private fun acquireWakeLock() {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HBoxRouter::WakeLock")
-            wakeLock?.setReferenceCounted(false)
-        }
-        if (wakeLock?.isHeld == false) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HBoxRouter::KeepAlive247")
             wakeLock?.acquire()
         }
     }
@@ -153,58 +108,43 @@ class RouterService : Service() {
     private fun releaseWakeLock() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
+        wakeLock = null
     }
 
-    private fun createNotificationChannel() {
+    private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val ch = NotificationChannel(
                 CHANNEL_ID,
-                "H-Box Router 24/7",
+                "HBoxRouter LAN Service",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(ch)
         }
     }
 
     private fun buildNotification(text: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         } else {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
-        val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            flags
-        )
+        val pi = PendingIntent.getActivity(this, 0, openIntent, flags)
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("H-Box Router")
+            .setContentTitle("H-Box Router LAN")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_router)
             .setOngoing(true)
-            .setContentIntent(openIntent)
+            .setContentIntent(pi)
             .build()
-    }
-
-    private fun startInForeground(text: String) {
-        val notif = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
-    }
-
-    private fun updateNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification(text))
     }
 
     override fun onDestroy() {
         releaseWakeLock()
-        scope.cancel()
         super.onDestroy()
     }
 }

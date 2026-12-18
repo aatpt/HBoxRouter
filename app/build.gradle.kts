@@ -11,12 +11,19 @@ android {
         applicationId = "com.hbox.router"
         minSdk = 21
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 20
+        versionName = "2.0-LAN"
+
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
     }
 
     buildTypes {
         release {
+            isMinifyEnabled = false
+        }
+        debug {
             isMinifyEnabled = false
         }
     }
@@ -28,6 +35,18 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = false
+        }
     }
 }
 

@@ -7,37 +7,36 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object CryptoHbox {
-    private const val HEADER = "HBOX1:"
-    private const val SECRET_SEED = "HBoxRouter_TV_2026_SecureKey_#67"
-    private val IV_BYTES = ByteArray(16) { (it * 7 + 13).toByte() }
+    private const val PREFIX = "HBOX1:"
+    private const val SEED = "HBoxRouter_TV_2026_SecureKey_#67"
 
-    private fun getKey(): SecretKeySpec {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val keyBytes = digest.digest(SECRET_SEED.toByteArray(Charsets.UTF_8))
-        return SecretKeySpec(keyBytes, "AES")
+    private fun secretKey(): SecretKeySpec {
+        val digest = MessageDigest.getInstance("SHA-256").digest(SEED.toByteArray(Charsets.UTF_8))
+        return SecretKeySpec(digest, "AES")
     }
 
-    fun encryptToHbox(rawVless: String): String {
+    private fun ivSpec(): IvParameterSpec {
+        val iv = ByteArray(16) { (it * 7 + 13).toByte() }
+        return IvParameterSpec(iv)
+    }
+
+    fun encrypt(plainVless: String): String {
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, getKey(), IvParameterSpec(IV_BYTES))
-        val encrypted = cipher.doFinal(rawVless.trim().toByteArray(Charsets.UTF_8))
-        val b64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        return HEADER + b64
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey(), ivSpec())
+        val encrypted = cipher.doFinal(plainVless.trim().toByteArray(Charsets.UTF_8))
+        return PREFIX + Base64.encodeToString(encrypted, Base64.NO_WRAP)
     }
 
-    fun decryptFromHbox(content: String): String {
+    fun decrypt(content: String): String {
         val trimmed = content.trim()
         if (trimmed.startsWith("vless://", ignoreCase = true)) {
             return trimmed
         }
-        if (!trimmed.startsWith(HEADER)) {
-            throw IllegalArgumentException("صيغة ملف .hbox غير صالحة")
-        }
-        val b64 = trimmed.removePrefix(HEADER).trim()
-        val encrypted = Base64.decode(b64, Base64.DEFAULT)
+        require(trimmed.startsWith(PREFIX)) { "صيغة ملف .hbox غير صالحة" }
+        val b64 = trimmed.removePrefix(PREFIX).trim()
+        val raw = Base64.decode(b64, Base64.DEFAULT)
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, getKey(), IvParameterSpec(IV_BYTES))
-        val decrypted = cipher.doFinal(encrypted)
-        return String(decrypted, Charsets.UTF_8).trim()
+        cipher.init(Cipher.DECRYPT_MODE, secretKey(), ivSpec())
+        return String(cipher.doFinal(raw), Charsets.UTF_8).trim()
     }
 }

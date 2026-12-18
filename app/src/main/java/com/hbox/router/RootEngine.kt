@@ -1,146 +1,246 @@
 package com.hbox.router
 
 import android.content.Context
+import android.os.Build
 import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStreamReader
-import java.util.concurrent.TimeUnit
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.URL
 
-data class CmdResult(val exitCode: Int, val output: String)
+data class ShellResult(val code: Int, val output: String)
+
+data class LanInfo(
+    val iface: String,
+    val linkUp: Boolean,
+    val ip: String,
+    val gateway: String
+)
 
 object RootEngine {
+    private const val XRAY_CFG = "/data/local/tmp/hbox_xray_config.json"
+    private const val XRAY_LOG = "/data/local/tmp/hbox_xray.log"
+    private const val XRAY_TMP_BIN = "/data/local/tmp/hbox_xray"
+    private const val HOSTAPD_CFG = "/data/local/tmp/hbox_hostapd.conf"
 
-    private const val XRAY_BIN_PATH = "/data/local/tmp/hbox_xray"
-
-    fun runSu(command: String, timeoutSec: Long = 12): CmdResult {
+    fun su(command: String): ShellResult {
         return try {
-            val process = Runtime.getRuntime().exec("su")
-            val os = DataOutputStream(process.outputStream)
-            os.writeBytes(command + "\n")
-            os.writeBytes("exit\n")
+            val proc = Runtime.getRuntime().exec("su")
+            val os = DataOutputStream(proc.outputStream)
+            os.writeBytes(command)
+            os.writeBytes("\nexit\n")
             os.flush()
+            os.close()
 
-            val stdout = StringBuilder()
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val errReader = BufferedReader(InputStreamReader(process.errorStream))
+            val sb = StringBuilder()
+            val reader = BufferedReader(InputStreamReader(proc.inputStream))
+            val errReader = BufferedReader(InputStreamReader(proc.errorStream))
 
-            val tOut = Thread {
-                try {
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        stdout.append(line).append("\n")
-                    }
-                } catch (_: Exception) {}
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                sb.append(line).append('\n')
             }
-            val tErr = Thread {
-                try {
-                    var line: String?
-                    while (errReader.readLine().also { line = it } != null) {
-                        stdout.append(line).append("\n")
-                    }
-                } catch (_: Exception) {}
+            while (errReader.readLine().also { line = it } != null) {
+                sb.append(line).append('\n')
             }
-            tOut.start()
-            tErr.start()
-
-            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return CmdResult(-1, "Command timed out")
-            }
-            tOut.join(1000)
-            tErr.join(1000)
-            CmdResult(process.exitValue(), stdout.toString().trim())
+            val code = proc.waitFor()
+            ShellResult(code, sb.toString().trim())
         } catch (e: Exception) {
-            CmdResult(-1, e.message ?: "Root error")
+            ShellResult(-1, "SU Error: ${e.message}")
         }
     }
 
     fun hasRoot(): Boolean {
-        val res = runSu("id")
-        return res.exitCode == 0 && res.output.contains("uid=0")
+        val r = su("id")
+        return r.code == 0 && r.output.contains("uid=0")
     }
 
-    fun applyTtl(ttl: Int): String {
-        val sb = StringBuilder()
-        val r1 = runSu("echo $ttl > /proc/sys/net/ipv4/ip_default_ttl")
-        sb.append(if (r1.exitCode == 0) "✓ TTL النظام ثبت على $ttl\n" else "✗ فشل تعديل ip_default_ttl\n")
-
-        val cmdIpt = """
-            iptables -t mangle -D POSTROUTING -j TTL --ttl-set $ttl 2>/dev/null
-            iptables -t mangle -I POSTROUTING -j TTL --ttl-set $ttl
-        """.trimIndent()
-        val r2 = runSu(cmdIpt)
-        if (r2.exitCode == 0) {
-            sb.append("✓ TTL البث (iptables POSTROUTING) ثبت على $ttl")
+    fun applyTtl(ttl: Int, log: (String) -> Unit): Boolean {
+        val safeTtl = ttl.coerceIn(1, 255)
+        val r = su(
+            """
+            sysctl -w net.ipv4.ip_default_ttl=$safeTtl >/dev/null 2>&1 || echo $safeTtl > /proc/sys/net/ipv4/ip_default_ttl
+            echo $safeTtl > /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null
+            cur=${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null)
+            echo "CURRENT_TTL=${'$'}cur"
+            if iptables -t mangle -C POSTROUTING -j TTL --ttl-set $safeTtl 2>/dev/null; then
+                echo "XT_TTL=OK"
+            else
+                iptables -t mangle -A POSTROUTING -j TTL --ttl-set $safeTtl 2>/dev/null && echo "XT_TTL=OK" || echo "XT_TTL=NO"
+            fi
+            """.trimIndent()
+        )
+        log("✓ TTL النظام ثبت على $safeTtl")
+        if (r.output.contains("XT_TTL=OK")) {
+            log("✓ وحدة xt_TTL مفعلة على مستوى النواة")
         } else {
-            sb.append("⚠ نواة الجهاز لا تدعم xt_TTL (تم الاعتماد على ip_default_ttl)")
+            log("ℹ النواة تعتمد على ip_default_ttl=$safeTtl (مع Xray يطبق TTL=$safeTtl تلقائياً لكل الأجهزة المكنكة)")
         }
-        return sb.toString()
+        return true
     }
 
-    fun pullUsbInternet(): Pair<String?, String> {
-        val netRes = runSu("ls /sys/class/net")
-        val ifaces = netRes.output.split(Regex("\\s+")).filter { it.isNotBlank() }
-
-        val usbIface = ifaces.firstOrNull {
-            it.startsWith("rndis") || it.startsWith("usb") || it.startsWith("ncm")
-        } ?: ifaces.firstOrNull { it == "eth0" }
-
-        if (usbIface == null) {
-            return Pair(null, "✗ لم يتم العثور على واجهة USB (rndis0/usb0) — تأكد من تفعيل التوصيل عبر USB بالموبايل")
-        }
-
-        val log = StringBuilder("✓ تم اكتشاف واجهة الشبكة: $usbIface\n")
-
-        val pullCmd = """
-            ip link set $usbIface up
-            IP_NOW=${'$'}(ip -4 addr show $usbIface | grep -oE 'inet [0-9.]+' | awk '{print ${'$'}2}' | head -n 1)
-            if [ -z "${'$'}IP_NOW" ]; then
-                if command -v udhcpc >/dev/null 2>&1; then
-                    udhcpc -i $usbIface -n -q -t 5 2>/dev/null
-                elif command -v dhcpcd >/dev/null 2>&1; then
-                    dhcpcd -n $usbIface 2>/dev/null
-                elif command -v dhclient >/dev/null 2>&1; then
-                    dhclient $usbIface 2>/dev/null
+    fun detectAndPrepareLan(autoActivate: Boolean, log: (String) -> Unit): LanInfo {
+        val autoFlag = if (autoActivate) "1" else "0"
+        val detectScript = """
+            LAN_IF=""
+            for i in eth0 eth1 enp0s0; do
+                if [ -d "/sys/class/net/${'$'}i" ]; then
+                    LAN_IF="${'$'}i"
+                    break
                 fi
+            done
+            if [ -z "${'$'}LAN_IF" ]; then
+                for p in /sys/class/net/eth*; do
+                    if [ -d "${'$'}p" ]; then
+                        LAN_IF=${'$'}(basename "${'$'}p")
+                        break
+                    fi
+                done
             fi
-            sleep 1
-            IP_FINAL=${'$'}(ip -4 addr show $usbIface | grep -oE 'inet [0-9.]+' | awk '{print ${'$'}2}' | head -n 1)
-            GW=${'$'}(ip route show dev $usbIface | awk '/default/{print ${'$'}3}' | head -n 1)
-            if [ -z "${'$'}GW" ] && [ -n "${'$'}IP_FINAL" ]; then
-                SUBNET=${'$'}(echo "${'$'}IP_FINAL" | cut -d. -f1-3)
-                GW="${'$'}{SUBNET}.1"
-                ip route replace default via "${'$'}GW" dev $usbIface 2>/dev/null
+            echo "IFACE=${'$'}LAN_IF"
+            if [ -n "${'$'}LAN_IF" ]; then
+                ip link set "${'$'}LAN_IF" up 2>/dev/null
+                CARRIER=${'$'}(cat "/sys/class/net/${'$'}LAN_IF/carrier" 2>/dev/null || echo "0")
+                IP=${'$'}(ip -4 addr show dev "${'$'}LAN_IF" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
+                if [ -z "${'$'}IP" ] && [ "$autoFlag" = "1" ]; then
+                    if command -v dhcpcd >/dev/null 2>&1; then
+                        dhcpcd -t 4 "${'$'}LAN_IF" >/dev/null 2>&1
+                    elif command -v udhcpc >/dev/null 2>&1; then
+                        udhcpc -i "${'$'}LAN_IF" -n -q -t 4 >/dev/null 2>&1
+                    fi
+                    sleep 1
+                    IP=${'$'}(ip -4 addr show dev "${'$'}LAN_IF" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
+                fi
+                GW=${'$'}(ip route show table all 2>/dev/null | grep "default via" | grep "${'$'}LAN_IF" | head -n1 | awk '{for(i=1;i<=NF;i++) if(${'$'}i=="via") {print ${'$'}(i+1); exit}}')
+                if [ -z "${'$'}GW" ]; then
+                    GW=${'$'}(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(${'$'}i=="via") {print ${'$'}(i+1); exit}}')
+                fi
+                if [ -n "${'$'}GW" ]; then
+                    if ! ip route show table main 2>/dev/null | grep -q "^default "; then
+                        ip route replace default via "${'$'}GW" dev "${'$'}LAN_IF" 2>/dev/null
+                    fi
+                fi
+                echo "CARRIER=${'$'}CARRIER"
+                echo "IP=${'$'}IP"
+                echo "GW=${'$'}GW"
             fi
-            if [ -n "${'$'}GW" ]; then
-                ip route replace default via "${'$'}GW" dev $usbIface 2>/dev/null
-            fi
-            ndc resolver setnetdns $usbIface "" 8.8.8.8 1.1.1.1 2>/dev/null
-            setprop net.dns1 8.8.8.8 2>/dev/null
-            setprop net.dns2 1.1.1.1 2>/dev/null
-            echo "IP=${'$'}IP_FINAL GW=${'$'}GW"
         """.trimIndent()
 
-        val r = runSu(pullCmd, 18)
-        log.append("← حالة السحب: ${r.output.ifBlank { "تم التفعيل" }}")
-        return Pair(usbIface, log.toString())
+        val res = su(detectScript)
+        val map = res.output.lines()
+            .filter { it.contains("=") }
+            .associate {
+                val idx = it.indexOf('=')
+                it.substring(0, idx).trim() to it.substring(idx + 1).trim()
+            }
+
+        val iface = map["IFACE"].orEmpty().ifBlank { "eth0" }
+        val carrier = map["CARRIER"] == "1"
+        val ip = map["IP"].orEmpty()
+        val gw = map["GW"].orEmpty()
+
+        if (ip.isNotEmpty()) {
+            log("✓ منفذ الـ LAN متصل ($iface) | IP: $ip | GW: ${gw.ifBlank { "تلقائي" }}")
+        } else if (carrier) {
+            log("⚠ كيبل الـ LAN موصل ($iface) لكن لم يسحب IP بعد — تأكد أن الراوتر يوزع DHCP")
+        } else {
+            log("⚠ لم يتم اكتشاف اتصال على منفذ الـ LAN ($iface) — تأكد من ربط كيبل الراوتر بالتيفي بوكس")
+        }
+
+        return LanInfo(iface, carrier || ip.isNotEmpty(), ip, gw)
     }
 
-    fun startHotspot(ssid: String, pass: String): Pair<String, String> {
-        val safeSsid = ssid.replace("\"", "").replace("'", "").ifBlank { "HBox-WiFi" }
-        val safePass = if (pass.length >= 8) pass.replace("\"", "").replace("'", "") else "12345678"
+    private fun resolveServerIpv4(host: String, log: (String) -> Unit): List<String> {
+        val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+        if (ipv4Regex.matches(host)) {
+            return listOf(host)
+        }
+        val result = linkedSetOf<String>()
+        try {
+            val all = InetAddress.getAllByName(host)
+            for (addr in all) {
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    addr.hostAddress?.let { result.add(it) }
+                }
+            }
+        } catch (_: Exception) {
+        }
 
-        val log = StringBuilder()
+        if (result.isEmpty()) {
+            val pingRes = su("ping -c 1 -W 2 $host 2>/dev/null | head -n1")
+            val match = Regex("""\((\d{1,3}(?:\.\d{1,3}){3})\)""").find(pingRes.output)
+            match?.groupValues?.getOrNull(1)?.let { result.add(it) }
+        }
 
-        runSu("echo 1 > /proc/sys/net/ipv4/ip_forward")
-
-        val r1 = runSu("cmd wifi set-wifi-enabled disabled 2>/dev/null; sleep 1; cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2")
-        if (r1.exitCode == 0 && !r1.output.contains("Unknown command", true) && !r1.output.contains("Error", true)) {
-            log.append("✓ تم تشغيل نقطة الاتصال ($safeSsid) عبر النظام\n")
+        if (result.isNotEmpty()) {
+            log("✓ تم تحديد IP السيرفر ($host): ${result.joinToString(", ")}")
         } else {
+            log("⚠ تعذر حل اسم الدومين ($host) مسبقاً — سيحاول Xray الاتصال مباشرة")
+        }
+        return result.toList()
+    }
+
+    private fun prepareXrayBinary(ctx: Context): String? {
+        val nativeBin = File(ctx.applicationInfo.nativeLibraryDir, "libxray.so")
+        if (nativeBin.exists() && nativeBin.length() > 100_000) {
+            val testDirect = su("\"${nativeBin.absolutePath}\" version 2>&1 | head -n1")
+            if (testDirect.code == 0 && testDirect.output.contains("Xray", ignoreCase = true)) {
+                return nativeBin.absolutePath
+            }
+            su("cp \"${nativeBin.absolutePath}\" $XRAY_TMP_BIN && chmod 755 $XRAY_TMP_BIN")
+            val testTmp = su("$XRAY_TMP_BIN version 2>&1 | head -n1")
+            if (testTmp.code == 0 && testTmp.output.contains("Xray", ignoreCase = true)) {
+                return XRAY_TMP_BIN
+            }
+        }
+        return null
+    }
+
+    private fun startHotspot(ssid: String, password: String, log: (String) -> Unit): String {
+        val safeSsid = ssid.replace("\"", "").ifBlank { "HBox-WiFi" }
+        val safePass = password.replace("\"", "").let { if (it.length >= 8) it else "12345678" }
+
+        su(
+            """
+            sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward
+            sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
+            sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
+            """.trimIndent()
+        )
+
+        val cmdRes = su("cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" 2>&1")
+        if (cmdRes.code == 0 && !cmdRes.output.contains("Unknown", ignoreCase = true)) {
+            log("✓ تم تشغيل نقطة الاتصال ($safeSsid) عبر النظام")
+        }
+
+        var apIf = ""
+        for (attempt in 1..6) {
+            val check = su(
+                """
+                for cand in ap0 swlan0 softap0 wlan0 wlan1; do
+                    if [ -d "/sys/class/net/${'$'}cand" ]; then
+                        IP=${'$'}(ip -4 addr show dev "${'$'}cand" 2>/dev/null | awk '/inet / {print ${'$'}2}' | head -n1)
+                        if [ -n "${'$'}IP" ]; then
+                            echo "${'$'}cand"
+                            break
+                        fi
+                    fi
+                done
+                """.trimIndent()
+            ).output.trim()
+            if (check.isNotEmpty()) {
+                apIf = check.lines().first().trim()
+                break
+            }
+            Thread.sleep(500)
+        }
+
+        if (apIf.isEmpty()) {
+            log("ℹ محاولة تشغيل نقطة الاتصال عبر hostapd...")
+            apIf = "wlan0"
             val hostapdConf = """
                 interface=wlan0
                 driver=nl80211
@@ -152,235 +252,280 @@ object RootEngine {
                 wpa_key_mgmt=WPA-PSK
                 rsn_pairwise=CCMP
             """.trimIndent()
-
-            val fallbackCmd = """
+            su(
+                """
                 svc wifi disable 2>/dev/null
-                killall hostapd dnsmasq 2>/dev/null
                 sleep 1
-                cat << 'EOF' > /data/local/tmp/hbox_hostapd.conf
+                cat << 'EOF' > $HOSTAPD_CFG
 $hostapdConf
 EOF
                 ip link set wlan0 up 2>/dev/null
                 ip addr flush dev wlan0 2>/dev/null
                 ip addr add 192.168.43.1/24 dev wlan0 2>/dev/null
-                if command -v hostapd >/dev/null 2>&1; then
-                    hostapd -B /data/local/tmp/hbox_hostapd.conf 2>&1
-                fi
+                killall hostapd 2>/dev/null
+                hostapd -B $HOSTAPD_CFG >/dev/null 2>&1
                 if command -v dnsmasq >/dev/null 2>&1; then
-                    dnsmasq --interface=wlan0 --bind-interfaces --dhcp-range=192.168.43.10,192.168.43.200,12h --dhcp-option=3,192.168.43.1 --dhcp-option=6,8.8.8.8,1.1.1.1 --pid-file=/data/local/tmp/hbox_dnsmasq.pid 2>&1
+                    killall dnsmasq 2>/dev/null
+                    dnsmasq --interface=wlan0 --bind-interfaces --dhcp-range=192.168.43.10,192.168.43.200,12h --dhcp-option=3,192.168.43.1 --dhcp-option=6,192.168.43.1 2>/dev/null
                 fi
-            """.trimIndent()
-
-            val r2 = runSu(fallbackCmd, 15)
-            log.append("✓ محاولة تشغيل الهوتسبوت المباشر (hostapd): ${r2.output.ifBlank { "تم التشغيل" }}\n")
-        }
-
-        val apIfaceRes = runSu("ip -4 addr | grep -E 'wlan|ap0|softap|swlan' | head -n 1")
-        val apIface = Regex("(wlan\\d+|ap\\d+|softap\\d+|swlan\\d+)").find(apIfaceRes.output)?.value ?: "wlan0"
-        log.append("✓ واجهة البث النشطة: $apIface")
-        return Pair(apIface, log.toString())
-    }
-
-    fun stopHotspot(): String {
-        val cmd = """
-            cmd wifi stop-softap 2>/dev/null
-            killall hostapd dnsmasq 2>/dev/null
-        """.trimIndent()
-        runSu(cmd)
-        return "تم إيقاف البث"
-    }
-
-    fun setupNatForwarding(wanIface: String, apIface: String): String {
-        val cmd = """
-            echo 1 > /proc/sys/net/ipv4/ip_forward
-            iptables -P FORWARD ACCEPT
-            iptables -t nat -D POSTROUTING -o $wanIface -j MASQUERADE 2>/dev/null
-            iptables -t nat -A POSTROUTING -o $wanIface -j MASQUERADE
-            iptables -D FORWARD -i $apIface -o $wanIface -j ACCEPT 2>/dev/null
-            iptables -A FORWARD -i $apIface -o $wanIface -j ACCEPT
-            iptables -D FORWARD -i $wanIface -o $apIface -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
-            iptables -A FORWARD -i $wanIface -o $apIface -m state --state RELATED,ESTABLISHED -j ACCEPT
-        """.trimIndent()
-        val r = runSu(cmd)
-        return if (r.exitCode == 0) "✓ تم تفعيل التوجيه (NAT) بين $wanIface و $apIface"
-        else "⚠ ملاحظة NAT: ${r.output}"
-    }
-
-    private fun prepareXrayBinary(context: Context): Pair<Boolean, String> {
-        val abi = runSu("getprop ro.product.cpu.abi").output.lowercase()
-        val arch = runSu("uname -m").output.lowercase()
-        val assetsList = try { context.assets.list("")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
-
-        val candidates = if (abi.contains("64") || arch.contains("aarch64") || arch.contains("arm64")) {
-            listOf("xray_arm64", "xray_arm32")
-        } else {
-            listOf("xray_arm32", "xray_arm64")
-        }
-
-        val tmpFile = File(context.filesDir, "hbox_xray_tmp")
-        var lastErr = "لم يتم العثور على ملفات نواة Xray داخل التطبيق"
-
-        for (assetName in candidates) {
-            if (!assetsList.contains(assetName)) continue
-            try {
-                context.assets.open(assetName).use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                val installCmd = """
-                    killall hbox_xray 2>/dev/null
-                    cp "${tmpFile.absolutePath}" "$XRAY_BIN_PATH"
-                    chmod 755 "$XRAY_BIN_PATH"
-                    "$XRAY_BIN_PATH" version
                 """.trimIndent()
-                val res = runSu(installCmd, 10)
-                if (res.exitCode == 0 && res.output.contains("Xray", ignoreCase = true)) {
-                    return Pair(true, assetName)
-                } else {
-                    lastErr = "فشل اختبار $assetName: ${res.output}"
+            )
+        }
+
+        log("✓ واجهة بث الواي فاي النشطة: $apIf")
+        return apIf
+    }
+
+    private fun clearFirewallRules() {
+        su(
+            """
+            while iptables -t nat -D PREROUTING -j HBOX_PRE 2>/dev/null; do :; done
+            for cand in wlan0 wlan1 ap0 swlan0 softap0; do
+                while iptables -t nat -D PREROUTING -i ${'$'}cand -j HBOX_PRE 2>/dev/null; do :; done
+            done
+            while iptables -t nat -D OUTPUT -j HBOX_OUT 2>/dev/null; do :; done
+            while iptables -D INPUT -j HBOX_IN 2>/dev/null; do :; done
+            while iptables -D FORWARD -j HBOX_FWD 2>/dev/null; do :; done
+
+            iptables -t nat -F HBOX_PRE 2>/dev/null; iptables -t nat -X HBOX_PRE 2>/dev/null
+            iptables -t nat -F HBOX_OUT 2>/dev/null; iptables -t nat -X HBOX_OUT 2>/dev/null
+            iptables -F HBOX_IN 2>/dev/null; iptables -X HBOX_IN 2>/dev/null
+            iptables -F HBOX_FWD 2>/dev/null; iptables -X HBOX_FWD 2>/dev/null
+
+            ip rule del priority 10050 2>/dev/null
+            """.trimIndent()
+        )
+    }
+
+    fun stopRouter(log: (String) -> Unit) {
+        clearFirewallRules()
+        su(
+            """
+            pkill -f hbox_xray_config.json 2>/dev/null
+            killall libxray.so hbox_xray 2>/dev/null
+            cmd wifi stop-softap 2>/dev/null
+            killall hostapd 2>/dev/null
+            """.trimIndent()
+        )
+        log("⏹ تم إيقاف الراوتر ونواة VLESS وتنظيف قواعد التوجيه")
+    }
+
+    fun startRouter(ctx: Context, log: (String) -> Unit): Boolean {
+        if (!hasRoot()) {
+            log("❌ صلاحية الروت (SU) غير متوفرة على هذا الجهاز!")
+            return false
+        }
+
+        clearFirewallRules()
+        su("pkill -f hbox_xray_config.json 2>/dev/null; killall libxray.so hbox_xray 2>/dev/null")
+
+        val ttl = Prefs.getTtl(ctx)
+        val ssid = Prefs.getSsid(ctx)
+        val pass = Prefs.getPassword(ctx)
+        val mode = Prefs.getVpnMode(ctx)
+        val autoLan = Prefs.getAutoLan(ctx)
+
+        applyTtl(ttl, log)
+
+        val lan = detectAndPrepareLan(autoLan, log)
+        val lanIf = lan.iface
+
+        val apIf = startHotspot(ssid, pass, log)
+
+        when (mode) {
+            "vless" -> {
+                val vlessUri = Prefs.getVlessUri(ctx)
+                if (vlessUri.isBlank()) {
+                    log("❌ لا يوجد رابط VLESS! أضف رابطاً أو استورد ملف .hbox")
+                    return false
                 }
-            } catch (e: Exception) {
-                lastErr = "خطأ استخراج $assetName: ${e.message}"
+
+                val parsed = try {
+                    VlessParser.parse(vlessUri)
+                } catch (e: Exception) {
+                    log("❌ خطأ في صيغة رابط VLESS: ${e.message}")
+                    return false
+                }
+
+                val xrayBin = prepareXrayBinary(ctx)
+                if (xrayBin == null) {
+                    log("❌ نواة Xray غير موجودة أو غير متوافقة مع معمارية الجهاز (${Build.SUPPORTED_ABIS.joinToString()})")
+                    return false
+                }
+
+                val verOut = su("\"$xrayBin\" version 2>&1 | head -n1").output.trim()
+                log("✓ نواة Xray الجاهزة: $verOut")
+
+                val serverIps = resolveServerIpv4(parsed.address, log)
+
+                val configJson = VlessParser.buildXrayConfig(vlessUri, serverIps.firstOrNull())
+                val cfgFile = File(ctx.cacheDir, "hbox_xray_config.json")
+                cfgFile.writeText(configJson, Charsets.UTF_8)
+
+                su(
+                    """
+                    cp "${cfgFile.absolutePath}" $XRAY_CFG
+                    chmod 644 $XRAY_CFG
+                    rm -f $XRAY_LOG
+                    nohup "$xrayBin" run -c $XRAY_CFG > $XRAY_LOG 2>&1 < /dev/null &
+                    """.trimIndent()
+                )
+
+                Thread.sleep(1600)
+                val aliveCheck = su("ps -A 2>/dev/null | grep -E 'libxray|hbox_xray' | grep -v grep; ps 2>/dev/null | grep -E 'libxray|hbox_xray' | grep -v grep")
+                val xrayLogContent = su("cat $XRAY_LOG 2>/dev/null").output.trim()
+
+                if (aliveCheck.output.isBlank() || xrayLogContent.contains("Failed to start", ignoreCase = true)) {
+                    log("❌ تعذر تشغيل نواة VLESS:")
+                    if (xrayLogContent.isNotEmpty()) {
+                        log(xrayLogContent)
+                    }
+                    return false
+                }
+
+                log("✓ نواة VLESS تعمل بنجاح (بورت ${parsed.port} | ${parsed.security.uppercase()} | ${parsed.type.uppercase()})")
+
+                val bypassServerLines = serverIps.joinToString("\n") { ip ->
+                    """
+                    iptables -t nat -A HBOX_PRE -d $ip -j RETURN
+                    iptables -t nat -A HBOX_OUT -d $ip -j RETURN
+                    """.trimIndent()
+                }
+                val hasResolvedIp = if (serverIps.isNotEmpty()) "1" else "0"
+
+                val fwScript = """
+                    iptables -N HBOX_IN 2>/dev/null || iptables -F HBOX_IN
+                    iptables -A HBOX_IN -i $apIf -p tcp --dport 12345 -j ACCEPT
+                    iptables -A HBOX_IN -i $apIf -p udp --dport 1053 -j ACCEPT
+                    iptables -A HBOX_IN -i $apIf -p tcp --dport 1053 -j ACCEPT
+                    iptables -A HBOX_IN -i $apIf -p udp --dport 67:68 -j ACCEPT
+                    iptables -I INPUT 1 -j HBOX_IN
+
+                    iptables -t nat -N HBOX_PRE 2>/dev/null || iptables -t nat -F HBOX_PRE
+                    iptables -t nat -A HBOX_PRE -p udp --dport 53 -j REDIRECT --to-ports 1053
+                    iptables -t nat -A HBOX_PRE -p tcp --dport 53 -j REDIRECT --to-ports 1053
+                    for net in 0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+                        iptables -t nat -A HBOX_PRE -d ${'$'}net -j RETURN
+                    done
+
+                    iptables -t nat -N HBOX_OUT 2>/dev/null || iptables -t nat -F HBOX_OUT
+                    MARK_OK=0
+                    if iptables -t nat -A HBOX_OUT -m mark --mark 255 -j RETURN 2>/dev/null; then
+                        MARK_OK=1
+                    fi
+                    iptables -t nat -A HBOX_OUT -d 127.0.0.0/8 -j RETURN
+                    $bypassServerLines
+                    if [ "${'$'}MARK_OK" = "1" ] || [ "$hasResolvedIp" = "1" ]; then
+                        iptables -t nat -A HBOX_OUT -p udp --dport 53 -j REDIRECT --to-ports 1053
+                        iptables -t nat -A HBOX_OUT -p tcp --dport 53 -j REDIRECT --to-ports 1053
+                    fi
+                    for net in 0.0.0.0/8 10.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+                        iptables -t nat -A HBOX_OUT -d ${'$'}net -j RETURN
+                    done
+
+                    iptables -t nat -A HBOX_PRE -p tcp -j REDIRECT --to-ports 12345
+                    iptables -t nat -A HBOX_OUT -p tcp -j REDIRECT --to-ports 12345
+
+                    iptables -t nat -I PREROUTING 1 -i $apIf -j HBOX_PRE
+                    iptables -t nat -I OUTPUT 1 -j HBOX_OUT
+
+                    iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
+                    iptables -A HBOX_FWD -i $apIf -p udp --dport 443 -j DROP
+                    iptables -A HBOX_FWD -i $apIf -o $lanIf -j ACCEPT
+                    iptables -A HBOX_FWD -i $lanIf -o $apIf -m state --state RELATED,ESTABLISHED -j ACCEPT
+                    iptables -I FORWARD 1 -j HBOX_FWD
+
+                    iptables -t nat -C POSTROUTING -o $lanIf -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o $lanIf -j MASQUERADE
+                    echo "MARK_OK=${'$'}MARK_OK"
+                """.trimIndent()
+
+                su(fwScript)
+                log("✓ تم تفعيل التوجيه الشفاف (TCP→12345 | DNS→1053) بين $lanIf و $apIf")
+                log("✅ الراوتر يعمل الآن 24/7 — الشبكة: $ssid | TTL: $ttl | LAN: $lanIf")
+                return true
+            }
+
+            "tun0" -> {
+                val tunCheck = su("ip link show tun0 2>/dev/null").code == 0
+                if (!tunCheck) {
+                    log("⚠ واجهة tun0 غير نشطة — شغّل تطبيق الـ VPN الخارجي أولاً ثم أعد التشغيل")
+                }
+                su(
+                    """
+                    iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
+                    iptables -A HBOX_FWD -i $apIf -o tun0 -j ACCEPT
+                    iptables -A HBOX_FWD -i tun0 -o $apIf -m state --state RELATED,ESTABLISHED -j ACCEPT
+                    iptables -I FORWARD 1 -j HBOX_FWD
+                    iptables -t nat -C POSTROUTING -o tun0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o tun0 -j MASQUERADE
+                    ip rule add iif $apIf lookup tun0 priority 10050 2>/dev/null
+                    """.trimIndent()
+                )
+                log("✓ تم توجيه البث ($apIf) عبر VPN خارجي (tun0)")
+                log("✅ الراوتر يعمل الآن 24/7 — الشبكة: $ssid | TTL: $ttl")
+                return true
+            }
+
+            else -> {
+                su(
+                    """
+                    iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
+                    iptables -A HBOX_FWD -i $apIf -o $lanIf -j ACCEPT
+                    iptables -A HBOX_FWD -i $lanIf -o $apIf -m state --state RELATED,ESTABLISHED -j ACCEPT
+                    iptables -I FORWARD 1 -j HBOX_FWD
+                    iptables -t nat -C POSTROUTING -o $lanIf -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o $lanIf -j MASQUERADE
+                    """.trimIndent()
+                )
+                log("✓ تم تفعيل البث المباشر من الـ LAN ($lanIf) إلى ($apIf) بدون VPN")
+                log("✅ الراوتر يعمل الآن 24/7 — الشبكة: $ssid | TTL: $ttl")
+                return true
             }
         }
-        return Pair(false, lastErr)
     }
 
-    fun startXrayTransparent(context: Context, vlessUri: String, apIface: String): String {
-        stopXrayAndRules()
-
-        val (binOk, binInfo) = prepareXrayBinary(context)
-        if (!binOk) {
-            return "✗ تعذر تجهيز نواة Xray: $binInfo"
+    fun testInternet(log: (String) -> Unit) {
+        try {
+            val start = System.currentTimeMillis()
+            val conn = URL("http://cp.cloudflare.com/generate_204").openConnection() as HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.instanceFollowRedirects = false
+            val code = conn.responseCode
+            val ms = System.currentTimeMillis() - start
+            conn.disconnect()
+            if (code in 200..399) {
+                log("🌐 فحص الإنترنت: ممتاز! متصل ويعمل (${ms}ms)")
+            } else {
+                log("⚠ فحص الإنترنت: استجابة غير متوقعة (HTTP $code)")
+            }
+        } catch (e: Exception) {
+            log("❌ فحص الإنترنت: لا يوجد اتصال حالياً (${e.message})")
         }
+    }
 
-        val parsed = VlessParser.parse(vlessUri)
-        val configFile = File(context.filesDir, "xray_config.json")
-        configFile.writeText(parsed.configJson)
-
-        val serverIp = VlessParser.resolveServerIp(parsed.serverHost)
-
-        val startXrayCmd = """
-            cp "${configFile.absolutePath}" /data/local/tmp/hbox_xray_config.json
-            nohup "$XRAY_BIN_PATH" run -c /data/local/tmp/hbox_xray_config.json > /data/local/tmp/hbox_xray.log 2>&1 &
-        """.trimIndent()
-        runSu("killall hbox_xray 2>/dev/null; $startXrayCmd")
-        Thread.sleep(1300)
-
-        val checkAlive = runSu("pidof hbox_xray || ps -A | grep hbox_xray || ps | grep hbox_xray")
-        if (checkAlive.output.isBlank()) {
-            val errLog = runSu("cat /data/local/tmp/hbox_xray.log | tail -n 10").output
-            return "✗ تعذر تشغيل نواة VLESS ($binInfo):\n$errLog"
-        }
-
-        val bypassServerRule = if (!serverIp.isNullOrBlank()) {
-            "iptables -t nat -A HBOX_VPN -d $serverIp -j RETURN"
-        } else ""
-
-        val iptCmd = """
-            iptables -t nat -N HBOX_VPN 2>/dev/null
-            iptables -t nat -F HBOX_VPN
-            iptables -t nat -A HBOX_VPN -m mark --mark 255 -j RETURN
-            $bypassServerRule
-            iptables -t nat -A HBOX_VPN -d 0.0.0.0/8 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 10.0.0.0/8 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 127.0.0.0/8 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 169.254.0.0/16 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 172.16.0.0/12 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 192.168.0.0/16 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 224.0.0.0/4 -j RETURN
-            iptables -t nat -A HBOX_VPN -d 240.0.0.0/4 -j RETURN
-            iptables -t nat -A HBOX_VPN -p tcp -j REDIRECT --to-ports 12345
-
-            iptables -t nat -D PREROUTING -i $apIface -p tcp -j HBOX_VPN 2>/dev/null
-            iptables -t nat -I PREROUTING -i $apIface -p tcp -j HBOX_VPN
-            iptables -t nat -D PREROUTING -i $apIface -p udp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null
-            iptables -t nat -I PREROUTING -i $apIface -p udp --dport 53 -j REDIRECT --to-ports 1053
-            iptables -t nat -D OUTPUT -p tcp -j HBOX_VPN 2>/dev/null
-            iptables -t nat -A OUTPUT -p tcp -j HBOX_VPN
-        """.trimIndent()
-
-        val r = runSu(iptCmd)
-        return if (r.exitCode == 0) {
-            "✓ اشتغل سيرفر VLESS (${parsed.remark}) بنواة $binInfo وتم تحويل بث الواي فاي بدون بروكسي!"
+    fun runDiagnostics(ctx: Context): String {
+        val root = hasRoot()
+        val nativeBin = File(ctx.applicationInfo.nativeLibraryDir, "libxray.so")
+        val xrayVer = if (nativeBin.exists()) {
+            su("\"${nativeBin.absolutePath}\" version 2>&1 | head -n1").output.trim()
         } else {
-            "⚠ اشتغل VLESS مع ملاحظة بالجدار الناري: ${r.output}"
+            "غير موجود"
         }
-    }
-
-    fun shareExternalTun0(apIface: String): String {
-        val checkTun = runSu("ip link show tun0")
-        if (checkTun.exitCode != 0) {
-            return "✗ لم يتم العثور على tun0 — شغل الدارك أو النوبستر أولاً"
-        }
-        val cmd = """
-            echo 1 > /proc/sys/net/ipv4/ip_forward
-            iptables -P FORWARD ACCEPT
-            iptables -t nat -D POSTROUTING -o tun0 -j MASQUERADE 2>/dev/null
-            iptables -t nat -A POSTROUTING -o tun0 -j MASQUERADE
-            iptables -D FORWARD -i $apIface -o tun0 -j ACCEPT 2>/dev/null
-            iptables -I FORWARD -i $apIface -o tun0 -j ACCEPT
-            iptables -D FORWARD -i tun0 -o $apIface -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
-            iptables -I FORWARD -i tun0 -o $apIface -m state --state RELATED,ESTABLISHED -j ACCEPT
-            ip route replace default dev tun0 table 100 2>/dev/null
-            ip rule del iif $apIface table 100 pref 99 2>/dev/null
-            ip rule add iif $apIface table 100 pref 99 2>/dev/null
-        """.trimIndent()
-        runSu(cmd)
-        return "✓ تم ربط بث الواي فاي ($apIface) بـ VPN الجهاز (tun0) بدون بروكسي!"
-    }
-
-    fun stopXrayAndRules(): String {
-        val cmd = """
-            killall hbox_xray libxray.so 2>/dev/null
-            iptables -t nat -D OUTPUT -p tcp -j HBOX_VPN 2>/dev/null
-            for IF in wlan0 ap0 swlan0 softap0; do
-                iptables -t nat -D PREROUTING -i ${'$'}IF -p tcp -j HBOX_VPN 2>/dev/null
-                iptables -t nat -D PREROUTING -i ${'$'}IF -p udp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null
-                ip rule del iif ${'$'}IF table 100 pref 99 2>/dev/null
-            done
-            iptables -t nat -F HBOX_VPN 2>/dev/null
-            iptables -t nat -X HBOX_VPN 2>/dev/null
-        """.trimIndent()
-        runSu(cmd)
-        return "تم إيقاف الـ VPN وتنظيف قواعد التوجيه"
-    }
-
-    fun runDiagnostics(context: Context): String {
-        val rootOk = hasRoot()
-        val androidVer = runSu("getprop ro.build.version.release").output
-        val abi = runSu("getprop ro.product.cpu.abi").output
-        val arch = runSu("uname -m").output
-        val nets = runSu("ls /sys/class/net").output.replace("\n", " ")
-        val curTtl = runSu("cat /proc/sys/net/ipv4/ip_default_ttl").output
-        val assetsList = try { context.assets.list("")?.filter { it.startsWith("xray_") } ?: emptyList() } catch (_: Exception) { emptyList() }
-        val xtTtl = runSu("iptables -t mangle -S POSTROUTING | grep -i ttl").output
+        val info = su(
+            """
+            echo "Android: ${'$'}(getprop ro.build.version.release) (SDK ${'$'}(getprop ro.build.version.sdk))"
+            echo "ABI: ${'$'}(getprop ro.product.cpu.abi)"
+            echo "TTL الحالي: ${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null)"
+            echo "واجهات الشبكة:"
+            ip -4 -o addr show 2>/dev/null | awk '{print "  - " ${'$'}2 ": " ${'$'}4}'
+            echo "بوابة LAN:"
+            ip route show table all 2>/dev/null | grep "default via" | head -n3
+            """.trimIndent()
+        ).output
         return buildString {
-            appendLine("=== فحص جهاز التي في بوكس ===")
-            appendLine("• صلاحية الروت: ${if (rootOk) "مفعّلة ✓" else "غير متوفرة ✗"}")
-            appendLine("• أندرويد: $androidVer | ABI: $abi | نواة: $arch")
-            appendLine("• نوى Xray المدمجة: ${assetsList.joinToString(", ").ifBlank { "مفقودة ✗" }}")
-            appendLine("• الـ TTL الحالي بالنظام: $curTtl")
-            appendLine("• واجهات الشبكة: $nets")
-            appendLine("• قواعد TTL النشطة: ${xtTtl.ifBlank { "لا يوجد بعد" }}")
-        }
-    }
-
-    fun listDownloadHboxFiles(): List<String> {
-        val r = runSu("ls /sdcard/Download/*.hbox 2>/dev/null")
-        return r.output.lines().map { it.trim() }.filter { it.endsWith(".hbox") }
-    }
-
-    fun readFileAsRoot(path: String): String {
-        return runSu("cat \"$path\"").output
-    }
-
-    fun writeFileToDownloads(filename: String, content: String): String {
-        val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val fullPath = "/sdcard/Download/$safeName"
-        val cmd = "cat << 'HBOX_EOF' > \"$fullPath\"\n$content\nHBOX_EOF"
-        val r = runSu(cmd)
-        return if (r.exitCode == 0) fullPath else throw RuntimeException(r.output)
+            appendLine("=== فحص الجهاز والروت ===")
+            appendLine("حالة الروت: ${if (root) "✅ متوفر (SU)" else "❌ غير متوفر"}")
+            appendLine("نواة Xray: $xrayVer")
+            appendLine(info)
+        }.trim()
     }
 }

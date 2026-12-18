@@ -1,389 +1,361 @@
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>H-Box Router</title>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>H-Box Router LAN</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif; }
-  html, body {
-    width: 100vw; height: 100vh; overflow: hidden;
-    background: radial-gradient(circle at 15% 15%, #12263f 0%, #090d16 55%, #05080f 100%);
-    color: #eef4ff;
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  body {
+    background: radial-gradient(circle at top right, #0e2a56 0%, #060d1e 55%, #040812 100%);
+    color: #eef5ff;
+    min-height: 100vh;
+    padding: 14px 18px;
+    overflow-x: hidden;
   }
-  .app {
-    display: grid;
-    grid-template-rows: 64px 1fr;
-    height: 100vh;
-    padding: 14px 22px;
-    gap: 14px;
-  }
-  header {
-    display: flex; align-items: center; justify-content: space-between;
-    background: rgba(255,255,255,0.05);
-    border: 1px solid rgba(255,255,255,0.12);
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: rgba(15, 32, 68, 0.62);
+    border: 1px solid rgba(56, 189, 248, 0.25);
     border-radius: 16px;
-    padding: 0 20px;
+    padding: 12px 18px;
+    margin-bottom: 14px;
     backdrop-filter: blur(12px);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
-  .logo-dot {
+  .dot {
     width: 14px; height: 14px; border-radius: 50%;
-    background: #ff4d6d; box-shadow: 0 0 14px #ff4d6d;
-    transition: all 0.3s;
+    background: #ef4444; box-shadow: 0 0 12px #ef4444;
+    transition: all 0.25s;
   }
-  .logo-dot.active { background: #00f5a0; box-shadow: 0 0 16px #00f5a0; }
-  .brand h1 { font-size: 21px; font-weight: 800; letter-spacing: 0.4px; }
-  .brand span { font-size: 13px; color: #8da6c8; margin-right: 8px; }
+  .dot.on { background: #10b981; box-shadow: 0 0 14px #10b981; }
+  .brand h1 { font-size: 20px; font-weight: 800; letter-spacing: 0.4px; }
+  .brand small { color: #93c5fd; font-size: 13px; display: block; margin-top: 2px; }
   .status-pill {
-    padding: 6px 16px; border-radius: 999px; font-size: 14px; font-weight: 700;
-    background: rgba(255,77,109,0.16); color: #ff859a; border: 1px solid rgba(255,77,109,0.4);
+    padding: 7px 14px; border-radius: 999px; font-weight: 700; font-size: 13px;
+    border: 1px solid rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.16); color: #fca5a5;
   }
-  .status-pill.active {
-    background: rgba(0,245,160,0.15); color: #00f5a0; border-color: rgba(0,245,160,0.45);
+  .status-pill.on {
+    border-color: rgba(16, 185, 129, 0.6); background: rgba(16, 185, 129, 0.18); color: #6ee7b7;
   }
 
   .grid {
     display: grid;
-    grid-template-columns: 1.05fr 1.15fr 0.9fr;
+    grid-template-columns: 1.05fr 1.15fr 0.95fr;
     gap: 14px;
-    min-height: 0;
+    align-items: stretch;
   }
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
   .card {
-    background: rgba(255,255,255,0.045);
-    border: 1px solid rgba(255,255,255,0.11);
-    border-radius: 18px;
-    padding: 16px;
-    display: flex; flex-direction: column; gap: 11px;
-    min-height: 0;
+    background: rgba(12, 26, 56, 0.66);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 16px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    backdrop-filter: blur(12px);
   }
   .card-title {
-    font-size: 16px; font-weight: 700; color: #00e5ff;
+    font-size: 15px; font-weight: 800; color: #38bdf8;
     display: flex; align-items: center; justify-content: space-between;
-    border-bottom: 1px solid rgba(255,255,255,0.08);
-    padding-bottom: 8px;
+    padding-bottom: 6px; border-bottom: 1px solid rgba(56, 189, 248, 0.15);
   }
-  label { font-size: 13px; color: #9cb2ce; display: block; margin-bottom: 4px; }
-  input[type="text"], input[type="number"], select, textarea {
-    width: 100%;
-    background: rgba(8,14,26,0.75);
-    border: 1.5px solid rgba(255,255,255,0.15);
-    color: #fff; border-radius: 10px;
-    padding: 9px 12px; font-size: 14px; outline: none;
-  }
-  textarea { resize: none; height: 76px; font-family: monospace; font-size: 12px; direction: ltr; text-align: left; }
+
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  label { display: block; font-size: 12px; color: #bae6fd; margin-bottom: 4px; font-weight: 600; }
 
-  .toggle-row {
+  input, select, textarea {
+    width: 100%;
+    background: rgba(5, 14, 32, 0.85);
+    color: #ffffff;
+    border: 1.5px solid rgba(56, 189, 248, 0.3);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.2s, box-shadow 0.2s;
+  }
+  textarea { resize: none; height: 84px; direction: ltr; text-align: left; font-family: monospace; font-size: 12px; }
+  input:focus, select:focus, textarea:focus, button:focus {
+    border-color: #38bdf8 !important;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45) !important;
+  }
+
+  .switch-row {
     display: flex; align-items: center; justify-content: space-between;
-    background: rgba(255,255,255,0.04);
-    border: 1.5px solid rgba(255,255,255,0.1);
-    border-radius: 12px; padding: 10px 12px; cursor: pointer;
+    background: rgba(5, 14, 32, 0.55);
+    border: 1px solid rgba(56, 189, 248, 0.18);
+    border-radius: 11px;
+    padding: 9px 12px;
+    cursor: pointer;
   }
-  .toggle-row span { font-size: 13.5px; font-weight: 600; }
-  .pill-switch {
+  .switch-row span { font-size: 13px; font-weight: 700; }
+  .toggle {
     width: 44px; height: 24px; border-radius: 999px;
-    background: #2b384e; position: relative; transition: 0.25s; flex-shrink: 0;
+    background: #334155; position: relative; transition: 0.2s; flex-shrink: 0;
   }
-  .pill-switch::after {
-    content: ''; position: absolute; width: 18px; height: 18px;
-    background: #fff; border-radius: 50%; top: 3px; right: 3px; transition: 0.25s;
+  .toggle::after {
+    content: ""; position: absolute; top: 3px; right: 3px;
+    width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: 0.2s;
   }
-  .toggle-row.on .pill-switch { background: #00d285; }
-  .toggle-row.on .pill-switch::after { transform: translateX(-20px); }
+  .toggle.on { background: #10b981; }
+  .toggle.on::after { right: 23px; }
 
-  .btn {
-    border: 1.5px solid rgba(255,255,255,0.15);
-    background: rgba(255,255,255,0.07);
-    color: #fff; border-radius: 12px;
-    padding: 11px 14px; font-size: 14px; font-weight: 700;
-    cursor: pointer; text-align: center; transition: 0.18s;
+  button {
+    border: 1.5px solid rgba(56, 189, 248, 0.45);
+    border-radius: 11px;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 800;
+    color: #ffffff;
+    background: linear-gradient(135deg, rgba(14, 116, 144, 0.85), rgba(30, 64, 175, 0.85));
+    cursor: pointer;
+    transition: transform 0.12s, box-shadow 0.15s;
   }
-  .btn-primary {
-    background: linear-gradient(135deg, #00c6ff 0%, #0072ff 100%);
-    border-color: transparent; font-size: 16px; padding: 14px;
+  button:active { transform: scale(0.98); }
+  .btn-main {
+    margin-top: auto;
+    padding: 14px;
+    font-size: 16px;
+    border-color: rgba(16, 185, 129, 0.8);
+    background: linear-gradient(135deg, #059669, #10b981);
   }
-  .btn-danger {
-    background: linear-gradient(135deg, #ff416c 0%, #ff4b2b 100%);
-    border-color: transparent; font-size: 16px; padding: 14px;
+  .btn-main.stop {
+    border-color: rgba(244, 63, 94, 0.9);
+    background: linear-gradient(135deg, #be123c, #f43f5e);
   }
-  .btn-accent {
-    background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: #7ef2ff;
+  .btn-sub {
+    background: rgba(15, 35, 72, 0.85);
+    border-color: rgba(148, 163, 184, 0.35);
   }
-
-  .focusable:focus, .tv-focus {
-    outline: none !important;
-    border-color: #00e5ff !important;
-    box-shadow: 0 0 0 3px rgba(0,229,255,0.45), 0 0 18px rgba(0,229,255,0.35) !important;
-    transform: scale(1.02);
+  .btn-mini {
+    padding: 4px 10px; font-size: 12px; border-radius: 8px;
+    background: rgba(30, 41, 59, 0.9); border-color: rgba(148, 163, 184, 0.4);
   }
 
   .log-box {
     flex: 1;
-    background: rgba(4,7,14,0.85);
-    border: 1px solid rgba(255,255,255,0.1);
-    border-radius: 12px;
-    padding: 12px;
-    font-family: monospace;
-    font-size: 12.5px;
-    line-height: 1.65;
-    color: #c2f0ff;
+    min-height: 310px;
+    max-height: 410px;
     overflow-y: auto;
+    background: rgba(3, 9, 22, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 12px;
+    padding: 10px;
+    font-size: 12px;
+    line-height: 1.6;
     white-space: pre-wrap;
     word-break: break-word;
+    color: #dbeafe;
   }
-  .hint { font-size: 11.5px; color: #7a92b2; text-align: center; }
+  .hint { text-align: center; font-size: 11px; color: #94a3b8; margin-top: 4px; }
 </style>
 </head>
 <body>
-<div class="app">
-  <header>
-    <div class="brand">
-      <div id="statusDot" class="logo-dot"></div>
-      <h1>H-Box Router</h1>
-      <span>بث بدون بروكسي • TTL 67 • USB • VLESS</span>
+
+<div class="topbar">
+  <div class="brand">
+    <div id="statusDot" class="dot"></div>
+    <div>
+      <h1>H-Box Router <span style="color:#38bdf8">LAN v2</span></h1>
+      <small>LAN (eth0) • TTL 67 • Xray v25 VLESS • بث بدون بروكسي</small>
     </div>
-    <div id="statusPill" class="status-pill">متوقف</div>
-  </header>
+  </div>
+  <div id="statusPill" class="status-pill">متوقف</div>
+</div>
 
-  <div class="grid">
-    <div class="card">
-      <div class="card-title">إعدادات البث والـ TTL</div>
-      <div class="row2">
-        <div>
-          <label>اسم شبكة الواي فاي</label>
-          <input id="ssid" class="focusable" type="text" value="HBox-WiFi">
-        </div>
-        <div>
-          <label>كلمة السر (8+ رموز)</label>
-          <input id="pass" class="focusable" type="text" value="12345678">
-        </div>
-      </div>
+<div class="grid">
+  <!-- Panel 1: Hotspot, TTL, LAN -->
+  <div class="card">
+    <div class="card-title">إعدادات البث والـ TTL والـ LAN</div>
 
-      <div class="row2">
-        <div>
-          <label>قيمة الـ TTL</label>
-          <input id="ttl" class="focusable" type="number" value="67" min="1" max="255">
-        </div>
-        <div style="display:flex;align-items:flex-end;">
-          <button class="btn btn-accent focusable" style="width:100%" onclick="applyTtlOnly()">تثبيت TTL الآن</button>
-        </div>
-      </div>
-
-      <div id="tgUsb" class="toggle-row on focusable" tabindex="0" onclick="toggleFlag('tgUsb')">
-        <span>سحب النت تلقائياً من الـ USB</span>
-        <div class="pill-switch"></div>
-      </div>
-
-      <div id="tgBoot" class="toggle-row focusable" tabindex="0" onclick="toggleFlag('tgBoot')">
-        <span>تشغيل تلقائي 24 ساعة عند إقلاع الجهاز</span>
-        <div class="pill-switch"></div>
-      </div>
-
-      <button id="mainBtn" class="btn btn-primary focusable" style="margin-top:auto" onclick="toggleRouter()">
-        🚀 تشغيل الراوتر والبث الكامل
-      </button>
-    </div>
-
-    <div class="card">
-      <div class="card-title">محرك الـ VPN المدمج (VLESS / .hbox)</div>
+    <div class="row2">
       <div>
-        <label>وضع تمرير الإنترنت للبث (بدون بروكسي)</label>
-        <select id="vpnMode" class="focusable">
-          <option value="xray">VLESS مدمج داخل التطبيق (الأفضل لـ 24 ساعة)</option>
-          <option value="tun0">بث نت تطبيق خارجي (الدارك / النوبستر tun0)</option>
-          <option value="off">بث مباشر بدون VPN (USB + TTL فقط)</option>
-        </select>
+        <label>اسم شبكة الواي فاي</label>
+        <input id="ssid" type="text" value="HBox-WiFi" />
       </div>
-
       <div>
-        <label>رابط VLESS (أو استيراد ملف .hbox)</label>
-        <textarea id="vless" class="focusable" placeholder="vless://uuid@server:443?type=ws&security=tls..."></textarea>
-      </div>
-
-      <div class="row2">
-        <button class="btn btn-accent focusable" onclick="importHbox()">📂 استيراد ملف .hbox</button>
-        <button class="btn focusable" onclick="scanDownload()">📥 سحب من Download</button>
-      </div>
-
-      <div class="row2">
-        <input id="exportName" class="focusable" type="text" placeholder="اسم ملف التصدير (مثلاً: social)">
-        <button class="btn focusable" onclick="exportHbox()">🔒 تشفير وحفظ .hbox</button>
-      </div>
-
-      <div class="row2" style="margin-top:auto">
-        <button class="btn focusable" onclick="pullUsbOnly()">🔌 سحب USB الآن</button>
-        <button class="btn focusable" onclick="runDiag()">🩺 فحص الجهاز والروت</button>
+        <label>كلمة السر (8+ رموز)</label>
+        <input id="password" type="text" value="12345678" />
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">
-        <span>السجل المباشر</span>
-        <button class="btn focusable" style="padding:4px 10px;font-size:12px" onclick="clearLog()">مسح</button>
+    <div class="row2" style="align-items:end;">
+      <div>
+        <label>قيمة الـ TTL</label>
+        <input id="ttl" type="number" value="67" />
       </div>
-      <div id="logBox" class="log-box">جاري تهيئة H-Box Router...</div>
-      <div class="hint">التنقل بالأسهم بالريموت • زر OK للتفعيل</div>
+      <button onclick="applyTtl()">تثبيت TTL الآن</button>
     </div>
+
+    <button class="switch-row" onclick="toggleSwitch('autoLan')">
+      <span>تنشيط منفذ الـ LAN تلقائياً (eth0)</span>
+      <div id="sw_autoLan" class="toggle on"></div>
+    </button>
+
+    <button class="switch-row" onclick="toggleSwitch('autoBoot')">
+      <span>تشغيل تلقائي 24 ساعة عند الإقلاع</span>
+      <div id="sw_autoBoot" class="toggle on"></div>
+    </button>
+
+    <button id="mainBtn" class="btn-main" onclick="toggleRouter()">▶ تشغيل الراوتر والبث</button>
+  </div>
+
+  <!-- Panel 2: VLESS / .hbox -->
+  <div class="card">
+    <div class="card-title">محرك الـ VPN المدمج (VLESS / .hbox)</div>
+
+    <div>
+      <label>وضع تمرير الإنترنت للبث (بدون بروكسي)</label>
+      <select id="vpnMode" onchange="save()">
+        <option value="vless">VLESS مدمج داخل التطبيق (الأفضل لـ 24 ساعة)</option>
+        <option value="tun0">مشاركة VPN خارجي عبر tun0</option>
+        <option value="off">بث نت الـ LAN مباشر بدون VPN</option>
+      </select>
+    </div>
+
+    <div>
+      <label>رابط VLESS (يدعم بورت 80 و 443) أو استيراد .hbox</label>
+      <textarea id="vlessUri" placeholder="vless://..."></textarea>
+    </div>
+
+    <div class="row2">
+      <button onclick="HBox.pullFromDownload()">📥 سحب من Download</button>
+      <button onclick="HBox.openFilePicker()">📂 استيراد ملف .hbox</button>
+    </div>
+
+    <div class="row2" style="align-items:center;">
+      <input id="exportName" type="text" placeholder="اسم الملف (مثلاً: waze80)" />
+      <button onclick="exportFile()">🔒 تشفير وحفظ .hbox</button>
+    </div>
+
+    <div class="row2" style="margin-top:auto;">
+      <button class="btn-sub" onclick="HBox.checkLanNow()">🔌 فحص الـ LAN الآن</button>
+      <button class="btn-sub" onclick="HBox.runDiagnostics()">🛠 فحص الجهاز والروت</button>
+    </div>
+  </div>
+
+  <!-- Panel 3: Live Logs -->
+  <div class="card">
+    <div class="card-title">
+      <span>السجل المباشر</span>
+      <div style="display:flex; gap:6px;">
+        <button class="btn-mini" onclick="HBox.testInternetNow()">🌐 فحص النت</button>
+        <button class="btn-mini" onclick="clearLog()">مسح</button>
+      </div>
+    </div>
+    <div id="logBox" class="log-box">جاهز للعمل عبر كيبل الـ LAN (eth0)...</div>
+    <div class="hint">التنقل بالأسهم بالريموت • زر OK للتفعيل</div>
   </div>
 </div>
 
 <script>
-  let isRunning = false;
+  const state = { autoLan: true, autoBoot: true, running: false };
 
-  function loadState() {
-    if (typeof AndroidBridge === 'undefined') return;
-    try {
-      const s = JSON.parse(AndroidBridge.getStateJson());
-      document.getElementById('ttl').value = s.ttl || 67;
-      document.getElementById('ssid').value = s.ssid || 'HBox-WiFi';
-      document.getElementById('pass').value = s.pass || '12345678';
-      document.getElementById('vless').value = s.vless || '';
-      document.getElementById('vpnMode').value = s.vpnMode || 'xray';
-      setToggle('tgBoot', !!s.autoBoot);
-      setToggle('tgUsb', s.autoUsb !== false);
-      updateRunningUI(!!s.running);
-      if (s.lastLog) document.getElementById('logBox').textContent = s.lastLog;
-    } catch (e) {
-      appendLog('خطأ تحميل الإعدادات: ' + e);
-    }
-  }
-
-  function setToggle(id, val) {
-    const el = document.getElementById(id);
-    if (val) el.classList.add('on'); else el.classList.remove('on');
-  }
-
-  function toggleFlag(id) {
-    const el = document.getElementById(id);
-    el.classList.toggle('on');
-    saveAll();
-  }
-
-  function saveAll() {
-    if (typeof AndroidBridge === 'undefined') return;
-    const ttl = parseInt(document.getElementById('ttl').value) || 67;
-    const ssid = document.getElementById('ssid').value;
-    const pass = document.getElementById('pass').value;
-    const vless = document.getElementById('vless').value;
-    const vpnMode = document.getElementById('vpnMode').value;
-    const autoBoot = document.getElementById('tgBoot').classList.contains('on');
-    const autoUsb = document.getElementById('tgUsb').classList.contains('on');
-    AndroidBridge.saveSettings(ttl, ssid, pass, vless, vpnMode, autoBoot, autoUsb);
+  function updateSwitches() {
+    document.getElementById('sw_autoLan').className = 'toggle' + (state.autoLan ? ' on' : '');
+    document.getElementById('sw_autoBoot').className = 'toggle' + (state.autoBoot ? ' on' : '');
   }
 
   function updateRunningUI(running) {
-    isRunning = running;
+    state.running = !!running;
     const dot = document.getElementById('statusDot');
     const pill = document.getElementById('statusPill');
     const btn = document.getElementById('mainBtn');
-    if (running) {
-      dot.classList.add('active');
-      pill.classList.add('active');
+    if (state.running) {
+      dot.className = 'dot on';
+      pill.className = 'status-pill on';
       pill.textContent = 'يعمل الآن 24/7';
-      btn.className = 'btn btn-danger focusable';
+      btn.className = 'btn-main stop';
       btn.textContent = '⏹ إيقاف الراوتر والبث';
     } else {
-      dot.classList.remove('active');
-      pill.classList.remove('active');
+      dot.className = 'dot';
+      pill.className = 'status-pill';
       pill.textContent = 'متوقف';
-      btn.className = 'btn btn-primary focusable';
-      btn.textContent = '🚀 تشغيل الراوتر والبث الكامل';
+      btn.className = 'btn-main';
+      btn.textContent = '▶ تشغيل الراوتر والبث';
     }
+  }
+
+  function collectSettings() {
+    return JSON.stringify({
+      ssid: document.getElementById('ssid').value.trim(),
+      password: document.getElementById('password').value.trim(),
+      ttl: parseInt(document.getElementById('ttl').value || '67', 10),
+      autoLan: state.autoLan,
+      autoBoot: state.autoBoot,
+      vpnMode: document.getElementById('vpnMode').value,
+      vlessUri: document.getElementById('vlessUri').value.trim()
+    });
+  }
+
+  function save() {
+    if (window.HBox) HBox.saveSettings(collectSettings());
+  }
+
+  function toggleSwitch(key) {
+    state[key] = !state[key];
+    updateSwitches();
+    save();
+  }
+
+  function applyTtl() {
+    save();
+    const val = parseInt(document.getElementById('ttl').value || '67', 10);
+    if (window.HBox) HBox.applyTtlNow(val);
   }
 
   function toggleRouter() {
-    saveAll();
-    if (typeof AndroidBridge === 'undefined') return;
-    if (isRunning) {
-      appendLog('⏳ جاري إيقاف الراوتر...');
-      AndroidBridge.stopRouter();
-    } else {
-      appendLog('⏳ جاري تشغيل الراوتر وتطبيق TTL وسحب USB والبث...');
-      AndroidBridge.startRouter();
-    }
+    if (window.HBox) HBox.toggleRouter(collectSettings());
   }
 
-  function applyTtlOnly() {
-    saveAll();
-    const ttl = parseInt(document.getElementById('ttl').value) || 67;
-    if (typeof AndroidBridge !== 'undefined') AndroidBridge.applyTtlNow(ttl);
-  }
-
-  function pullUsbOnly() {
-    if (typeof AndroidBridge !== 'undefined') AndroidBridge.pullUsbNow();
-  }
-
-  function runDiag() {
-    appendLog('⏳ جاري فحص الهاردوير والروت...');
-    if (typeof AndroidBridge !== 'undefined') AndroidBridge.runDiagnostics();
-  }
-
-  function importHbox() {
-    if (typeof AndroidBridge !== 'undefined') AndroidBridge.pickHboxFile();
-  }
-
-  function scanDownload() {
-    if (typeof AndroidBridge !== 'undefined') AndroidBridge.scanDownloadHbox();
-  }
-
-  function exportHbox() {
-    const vless = document.getElementById('vless').value.trim();
+  function exportFile() {
+    const uri = document.getElementById('vlessUri').value.trim();
     const name = document.getElementById('exportName').value.trim();
-    if (!vless) { appendLog('⚠ اكتب رابط vless:// أولاً قبل التشفير'); return; }
-    if (typeof AndroidBridge !== 'undefined') AndroidBridge.exportHboxFile(vless, name);
+    if (window.HBox) HBox.exportHbox(uri, name);
   }
 
   function clearLog() {
     document.getElementById('logBox').textContent = '';
+    if (window.HBox) HBox.clearLogs();
   }
 
-  window.appendLog = function(msg) {
+  window.onNativeLog = function(line) {
     const box = document.getElementById('logBox');
-    box.textContent = (box.textContent ? box.textContent + '\n' : '') + msg;
+    box.textContent = box.textContent ? (box.textContent + '\n' + line) : line;
     box.scrollTop = box.scrollHeight;
   };
 
-  window.onStatusUpdate = function(fullLog, running) {
-    document.getElementById('logBox').textContent = fullLog;
-    document.getElementById('logBox').scrollTop = document.getElementById('logBox').scrollHeight;
+  window.onRunningChanged = function(running) {
     updateRunningUI(running);
   };
 
-  window.onHboxLoaded = function(decodedVless, msg) {
-    document.getElementById('vless').value = decodedVless;
-    saveAll();
-    appendLog(msg);
+  window.setVlessFromNative = function(vless) {
+    document.getElementById('vlessUri').value = vless;
   };
 
-  document.addEventListener('keydown', function(e) {
-    const focusables = Array.from(document.querySelectorAll('.focusable'));
-    const idx = focusables.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
-      if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA') {
-        if (e.key === 'ArrowLeft') return;
-      }
-      e.preventDefault();
-      const next = focusables[(idx + 1) % focusables.length];
-      if (next) next.focus();
-    } else if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
-      if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA') {
-        if (e.key === 'ArrowRight') return;
-      }
-      e.preventDefault();
-      const prev = focusables[(idx - 1 + focusables.length) % focusables.length];
-      if (prev) prev.focus();
-    } else if (e.key === 'Enter' && document.activeElement.classList.contains('toggle-row')) {
-      e.preventDefault();
-      document.activeElement.click();
+  window.hydrateState = function(s) {
+    document.getElementById('ssid').value = s.ssid || 'HBox-WiFi';
+    document.getElementById('password').value = s.password || '12345678';
+    document.getElementById('ttl').value = s.ttl || 67;
+    document.getElementById('vpnMode').value = s.vpnMode || 'vless';
+    document.getElementById('vlessUri').value = s.vlessUri || '';
+    state.autoLan = s.autoLan !== false;
+    state.autoBoot = s.autoBoot !== false;
+    updateSwitches();
+    updateRunningUI(s.running);
+    if (s.logs) {
+      const box = document.getElementById('logBox');
+      box.textContent = s.logs;
+      box.scrollTop = box.scrollHeight;
     }
-  });
-
-  window.addEventListener('load', () => {
-    loadState();
-    const first = document.getElementById('mainBtn');
-    if (first) first.focus();
-  });
+  };
 </script>
 </body>
 </html>
