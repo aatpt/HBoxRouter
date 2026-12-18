@@ -172,7 +172,7 @@ class RouterService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("H-Box Router")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_tether_wifi)
+            .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
