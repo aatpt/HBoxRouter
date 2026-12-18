@@ -1,4 +1,4 @@
-name: Build HBoxRouter LAN v2.2 APK
+name: Build HBoxRouter LAN v2.3 APK
 
 on:
   push:
@@ -19,10 +19,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Download pinned Xray-core v25 (32-bit + 64-bit)
+      - name: Download Xray-core v25 + tun2socks (32-bit & 64-bit)
         run: |
           set -e
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a tmp_xray
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a tmp_bins
 
           download_xray() {
             DEST_DIR="$1"
@@ -30,12 +30,12 @@ jobs:
             for VER in v25.3.6 v25.1.30 v24.12.31 v24.11.30; do
               for ARCH_FILE in "$@"; do
                 URL="https://github.com/XTLS/Xray-core/releases/download/${VER}/${ARCH_FILE}"
-                echo "Trying ${URL} ..."
-                if curl -fSL --retry 2 -o "tmp_xray/xray.zip" "${URL}"; then
-                  echo "Downloaded ${VER} (${ARCH_FILE})"
-                  rm -rf tmp_xray/extract && mkdir -p tmp_xray/extract
-                  unzip -o "tmp_xray/xray.zip" xray -d tmp_xray/extract
-                  cp tmp_xray/extract/xray "${DEST_DIR}/libxray.so"
+                echo "Trying Xray: ${URL}"
+                if curl -fSL --retry 2 -o "tmp_bins/xray.zip" "${URL}"; then
+                  echo "Downloaded Xray ${VER} (${ARCH_FILE})"
+                  rm -rf tmp_bins/x && mkdir -p tmp_bins/x
+                  unzip -o "tmp_bins/xray.zip" xray -d tmp_bins/x
+                  cp tmp_bins/x/xray "${DEST_DIR}/libxray.so"
                   chmod 755 "${DEST_DIR}/libxray.so"
                   return 0
                 fi
@@ -49,11 +49,11 @@ jobs:
                 | first | .assets[] | select(.name == $name) | .browser_download_url
               ' | head -n1)
               if [ -n "$URL" ] && [ "$URL" != "null" ]; then
-                echo "Downloading via API: $URL"
-                curl -fSL --retry 2 -o "tmp_xray/xray.zip" "$URL"
-                rm -rf tmp_xray/extract && mkdir -p tmp_xray/extract
-                unzip -o "tmp_xray/xray.zip" xray -d tmp_xray/extract
-                cp tmp_xray/extract/xray "${DEST_DIR}/libxray.so"
+                echo "Downloading Xray via API: $URL"
+                curl -fSL --retry 2 -o "tmp_bins/xray.zip" "$URL"
+                rm -rf tmp_bins/x && mkdir -p tmp_bins/x
+                unzip -o "tmp_bins/xray.zip" xray -d tmp_bins/x
+                cp tmp_bins/x/xray "${DEST_DIR}/libxray.so"
                 chmod 755 "${DEST_DIR}/libxray.so"
                 return 0
               fi
@@ -62,11 +62,53 @@ jobs:
             exit 1
           }
 
+          download_tun2socks() {
+            DEST_DIR="$1"
+            shift
+            for VER in v2.5.2 v2.5.1 v2.6.0; do
+              for ARCH_FILE in "$@"; do
+                URL="https://github.com/xjasonlyu/tun2socks/releases/download/${VER}/${ARCH_FILE}"
+                echo "Trying tun2socks: ${URL}"
+                if curl -fSL --retry 2 -o "tmp_bins/tun.zip" "${URL}"; then
+                  echo "Downloaded tun2socks ${VER} (${ARCH_FILE})"
+                  rm -rf tmp_bins/t && mkdir -p tmp_bins/t
+                  unzip -o "tmp_bins/tun.zip" -d tmp_bins/t
+                  BIN_FILE=$(find tmp_bins/t -type f | head -n1)
+                  cp "$BIN_FILE" "${DEST_DIR}/libtun2socks.so"
+                  chmod 755 "${DEST_DIR}/libtun2socks.so"
+                  return 0
+                fi
+              done
+            done
+
+            API_URL="https://api.github.com/repos/xjasonlyu/tun2socks/releases/latest"
+            for ARCH_FILE in "$@"; do
+              URL=$(curl -s "$API_URL" | jq -r --arg name "$ARCH_FILE" '
+                .assets[] | select(.name == $name) | .browser_download_url
+              ' | head -n1)
+              if [ -n "$URL" ] && [ "$URL" != "null" ]; then
+                echo "Downloading tun2socks via API: $URL"
+                curl -fSL --retry 2 -o "tmp_bins/tun.zip" "$URL"
+                rm -rf tmp_bins/t && mkdir -p tmp_bins/t
+                unzip -o "tmp_bins/tun.zip" -d tmp_bins/t
+                BIN_FILE=$(find tmp_bins/t -type f | head -n1)
+                cp "$BIN_FILE" "${DEST_DIR}/libtun2socks.so"
+                chmod 755 "${DEST_DIR}/libtun2socks.so"
+                return 0
+              fi
+            done
+            echo "ERROR: Could not download tun2socks binary for ${DEST_DIR}"
+            exit 1
+          }
+
           download_xray "app/src/main/jniLibs/arm64-v8a" "Xray-android-arm64-v8a.zip" "Xray-linux-arm64-v8a.zip"
           download_xray "app/src/main/jniLibs/armeabi-v7a" "Xray-linux-arm32-v7a.zip" "Xray-android-arm32-v7a.zip"
 
-          ls -lh app/src/main/jniLibs/arm64-v8a/libxray.so app/src/main/jniLibs/armeabi-v7a/libxray.so
-          rm -rf tmp_xray
+          download_tun2socks "app/src/main/jniLibs/arm64-v8a" "tun2socks-linux-arm64.zip" "tun2socks-android-arm64.zip"
+          download_tun2socks "app/src/main/jniLibs/armeabi-v7a" "tun2socks-linux-armv7.zip" "tun2socks-android-armv7.zip"
+
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/
+          rm -rf tmp_bins
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -79,10 +121,10 @@ jobs:
       - name: Prepare APK
         run: |
           ls -lh app/build/outputs/apk/debug/app-debug.apk
-          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-LAN-v2.2.apk
+          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-LAN-v2.3.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HBoxRouter-LAN-v2.2-APK
-          path: HBoxRouter-LAN-v2.2.apk
+          name: HBoxRouter-LAN-v2.3-APK
+          path: HBoxRouter-LAN-v2.3.apk

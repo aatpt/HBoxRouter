@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
             .put("ttl", Prefs.getTtl(this))
             .put("autoLan", Prefs.getAutoLan(this))
             .put("autoBoot", Prefs.getAutoBoot(this))
+            .put("gameUdp", Prefs.getGameUdp(this))
             .put("vpnMode", Prefs.getVpnMode(this))
             .put("vlessUri", Prefs.getVlessUri(this))
             .put("serviceState", RouterService.currentState)
@@ -123,6 +124,7 @@ class MainActivity : AppCompatActivity() {
                 Prefs.setAutoLan(this@MainActivity, o.optBoolean("autoLan", true))
                 val autoBoot = o.optBoolean("autoBoot", true)
                 Prefs.setAutoBoot(this@MainActivity, autoBoot)
+                Prefs.setGameUdp(this@MainActivity, o.optBoolean("gameUdp", true))
                 Prefs.setVpnMode(this@MainActivity, o.optString("vpnMode", "vless"))
                 Prefs.setVlessUri(this@MainActivity, o.optString("vlessUri", ""))
                 ioScope.launch {
@@ -168,7 +170,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun testInternetNow() {
             ioScope.launch {
-                RouterService.appendLog("🌐 جاري فحص اتصال الإنترنت...")
+                RouterService.appendLog("🌐 جاري فحص اتصال الإنترنت ونفق الألعاب...")
                 RootEngine.testInternet(this@MainActivity) { RouterService.appendLog(it) }
             }
         }

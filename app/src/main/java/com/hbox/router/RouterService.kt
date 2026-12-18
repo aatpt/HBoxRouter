@@ -152,7 +152,7 @@ class RouterService : Service() {
                     setState("starting")
                     retryCount++
                     if (retryCount > 1) {
-                        appendLog("🔄 محاولة تشغيل تلقائية رقم $retryCount (بانتظار الـ LAN / النظام)...")
+                        appendLog("🔄 محاولة تشغيل تلقائية رقم $retryCount (بانتظار الـ LAN / الشبكة)...")
                     }
                     updateNotif("بانتظار الـ LAN وتشغيل الشبكة (محاولة $retryCount)...")
 
@@ -162,7 +162,7 @@ class RouterService : Service() {
                         retryCount = 0
                         setState("running")
                         val ssid = Prefs.getSsid(this@RouterService)
-                        updateNotif("يعمل 24/7 • $ssid • TTL ${started.ttl} • LAN ${started.lanIp}")
+                        updateNotif("يعمل 24/7 • $ssid • TTL ${started.ttl} • UDP:${started.udpMethod}")
                     } else {
                         delay(10_000L)
                         continue
@@ -198,6 +198,12 @@ class RouterService : Service() {
 
                 if (cur.mode == "vless" && !RootEngine.isXrayAlive()) {
                     appendLog("⚠ توقفت نواة VLESS — إعادة تشغيلها تلقائياً...")
+                    session = null
+                    continue
+                }
+
+                if (cur.udpMethod == "tun2socks" && !RootEngine.isTun2SocksAlive()) {
+                    appendLog("⚠ توقف نفق الألعاب (hbox0) — إعادة تشغيله تلقائياً...")
                     session = null
                     continue
                 }

@@ -25,6 +25,9 @@ object Prefs {
     fun getAutoBoot(ctx: Context): Boolean = sp(ctx).getBoolean("auto_boot", true)
     fun setAutoBoot(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("auto_boot", v).apply()
 
+    fun getGameUdp(ctx: Context): Boolean = sp(ctx).getBoolean("game_udp", true)
+    fun setGameUdp(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("game_udp", v).apply()
+
     fun getVpnMode(ctx: Context): String = sp(ctx).getString("vpn_mode", "vless") ?: "vless"
     fun setVpnMode(ctx: Context, v: String) = sp(ctx).edit().putString("vpn_mode", v).apply()
 

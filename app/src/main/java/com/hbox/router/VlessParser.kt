@@ -108,13 +108,17 @@ object VlessParser {
         )
     }
 
-    fun buildXrayConfig(rawUri: String, resolvedServerIp: String? = null): String {
+    fun buildXrayConfig(
+        rawUri: String,
+        resolvedServerIp: String? = null,
+        enableUdpTproxy: Boolean = false
+    ): String {
         val p = parse(rawUri)
 
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "warning"))
 
-        // DNS over TCP routed through VLESS proxy (works even when UDP 53 is blocked on server/SIM!)
+        // DNS over TCP routed through VLESS proxy
         val dnsObj = JSONObject()
         if (!resolvedServerIp.isNullOrBlank() && resolvedServerIp != p.address) {
             dnsObj.put("hosts", JSONObject().put(p.address, resolvedServerIp))
@@ -125,7 +129,7 @@ object VlessParser {
 
         val inbounds = JSONArray()
 
-        // Transparent TCP redirect inbound for hotspot + TV Box
+        // 1. Transparent TCP redirect inbound (38+ Mbps proven fast path)
         val redirIn = JSONObject()
             .put("tag", "redir-in")
             .put("port", 12345)
@@ -141,7 +145,7 @@ object VlessParser {
             )
         inbounds.put(redirIn)
 
-        // Transparent DNS inbound (intercepts client UDP/TCP port 53 -> resolves over TCP through VLESS!)
+        // 2. Transparent DNS inbound -> resolves over TCP inside VLESS
         val dnsIn = JSONObject()
             .put("tag", "dns-in")
             .put("port", 1053)
@@ -153,6 +157,36 @@ object VlessParser {
                 .put("network", "tcp,udp")
             )
         inbounds.put(dnsIn)
+
+        // 3. Local SOCKS5 inbound with FULL UDP enabled (for tun2socks gaming tunnel: PUBG / CoD / Voice)
+        val socksIn = JSONObject()
+            .put("tag", "socks-in")
+            .put("port", 10808)
+            .put("listen", "127.0.0.1")
+            .put("protocol", "socks")
+            .put("settings", JSONObject()
+                .put("auth", "noauth")
+                .put("udp", true)
+                .put("ip", "127.0.0.1")
+            )
+        inbounds.put(socksIn)
+
+        // 4. Optional native TPROXY UDP inbound (if TV Box kernel supports xt_TPROXY)
+        if (enableUdpTproxy) {
+            val tproxyUdpIn = JSONObject()
+                .put("tag", "tproxy-udp-in")
+                .put("port", 12346)
+                .put("listen", "0.0.0.0")
+                .put("protocol", "dokodemo-door")
+                .put("settings", JSONObject()
+                    .put("network", "udp")
+                    .put("followRedirect", true)
+                )
+                .put("streamSettings", JSONObject()
+                    .put("sockopt", JSONObject().put("tproxy", "tproxy"))
+                )
+            inbounds.put(tproxyUdpIn)
+        }
 
         root.put("inbounds", inbounds)
 
@@ -170,8 +204,7 @@ object VlessParser {
             .put("port", p.port)
             .put("users", JSONArray().put(userObj))
 
-        // IMPORTANT: NO sockopt.mark here! Android netd ip-rules reject custom SO_MARK values
-        // with "32000: from all unreachable". Server IP is explicitly bypassed in iptables HBOX_OUT instead.
+        // NO sockopt.mark so Android netd never hits 32000 unreachable!
         val streamSettings = JSONObject()
             .put("network", p.type)
             .put("security", p.security)
@@ -226,7 +259,6 @@ object VlessParser {
             }
         }
 
-        // First outbound = default ("proxy")
         val proxyOutbound = JSONObject()
             .put("tag", "proxy")
             .put("protocol", "vless")
@@ -234,7 +266,6 @@ object VlessParser {
             .put("streamSettings", streamSettings)
         outbounds.put(proxyOutbound)
 
-        // DNS outbound converts client UDP/TCP DNS queries into TCP DNS queries routed through "proxy"
         val dnsOutbound = JSONObject()
             .put("tag", "dns-out")
             .put("protocol", "dns")
