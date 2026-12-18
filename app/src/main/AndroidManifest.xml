@@ -17,7 +17,6 @@
     <application
         android:allowBackup="true"
         android:banner="@drawable/tv_banner"
-        android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:label="H-Box Router"
         android:supportsRtl="true"

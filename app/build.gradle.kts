@@ -9,14 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.hbox.router"
-        minSdk = 24
+        minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
@@ -32,12 +28,6 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
-    }
-
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
     }
 }
 

@@ -4,12 +4,15 @@ import android.content.Context
 import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 data class CmdResult(val exitCode: Int, val output: String)
 
 object RootEngine {
+
+    private const val XRAY_BIN_PATH = "/data/local/tmp/hbox_xray"
 
     fun runSu(command: String, timeoutSec: Long = 12): CmdResult {
         return try {
@@ -203,12 +206,53 @@ EOF
         else "⚠ ملاحظة NAT: ${r.output}"
     }
 
+    private fun prepareXrayBinary(context: Context): Pair<Boolean, String> {
+        val abi = runSu("getprop ro.product.cpu.abi").output.lowercase()
+        val arch = runSu("uname -m").output.lowercase()
+        val assetsList = try { context.assets.list("")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
+
+        val candidates = if (abi.contains("64") || arch.contains("aarch64") || arch.contains("arm64")) {
+            listOf("xray_arm64", "xray_arm32")
+        } else {
+            listOf("xray_arm32", "xray_arm64")
+        }
+
+        val tmpFile = File(context.filesDir, "hbox_xray_tmp")
+        var lastErr = "لم يتم العثور على ملفات نواة Xray داخل التطبيق"
+
+        for (assetName in candidates) {
+            if (!assetsList.contains(assetName)) continue
+            try {
+                context.assets.open(assetName).use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                val installCmd = """
+                    killall hbox_xray 2>/dev/null
+                    cp "${tmpFile.absolutePath}" "$XRAY_BIN_PATH"
+                    chmod 755 "$XRAY_BIN_PATH"
+                    "$XRAY_BIN_PATH" version
+                """.trimIndent()
+                val res = runSu(installCmd, 10)
+                if (res.exitCode == 0 && res.output.contains("Xray", ignoreCase = true)) {
+                    return Pair(true, assetName)
+                } else {
+                    lastErr = "فشل اختبار $assetName: ${res.output}"
+                }
+            } catch (e: Exception) {
+                lastErr = "خطأ استخراج $assetName: ${e.message}"
+            }
+        }
+        return Pair(false, lastErr)
+    }
+
     fun startXrayTransparent(context: Context, vlessUri: String, apIface: String): String {
         stopXrayAndRules()
 
-        val xrayBin = File(context.applicationInfo.nativeLibraryDir, "libxray.so")
-        if (!xrayBin.exists()) {
-            return "✗ نواة Xray غير موجودة داخل التطبيق (libxray.so)"
+        val (binOk, binInfo) = prepareXrayBinary(context)
+        if (!binOk) {
+            return "✗ تعذر تجهيز نواة Xray: $binInfo"
         }
 
         val parsed = VlessParser.parse(vlessUri)
@@ -217,14 +261,17 @@ EOF
 
         val serverIp = VlessParser.resolveServerIp(parsed.serverHost)
 
-        val startXrayCmd = "nohup ${xrayBin.absolutePath} run -c ${configFile.absolutePath} > /data/local/tmp/hbox_xray.log 2>&1 &"
-        runSu("killall libxray.so 2>/dev/null; $startXrayCmd")
-        Thread.sleep(1200)
+        val startXrayCmd = """
+            cp "${configFile.absolutePath}" /data/local/tmp/hbox_xray_config.json
+            nohup "$XRAY_BIN_PATH" run -c /data/local/tmp/hbox_xray_config.json > /data/local/tmp/hbox_xray.log 2>&1 &
+        """.trimIndent()
+        runSu("killall hbox_xray 2>/dev/null; $startXrayCmd")
+        Thread.sleep(1300)
 
-        val checkAlive = runSu("pidof libxray.so || ps -A | grep libxray.so")
+        val checkAlive = runSu("pidof hbox_xray || ps -A | grep hbox_xray || ps | grep hbox_xray")
         if (checkAlive.output.isBlank()) {
             val errLog = runSu("cat /data/local/tmp/hbox_xray.log | tail -n 10").output
-            return "✗ تعذر تشغيل نواة VLESS:\n$errLog"
+            return "✗ تعذر تشغيل نواة VLESS ($binInfo):\n$errLog"
         }
 
         val bypassServerRule = if (!serverIp.isNullOrBlank()) {
@@ -256,7 +303,7 @@ EOF
 
         val r = runSu(iptCmd)
         return if (r.exitCode == 0) {
-            "✓ اشتغل سيرفر VLESS (${parsed.remark}) وتم تحويل بث الواي فاي تلقائياً بدون بروكسي!"
+            "✓ اشتغل سيرفر VLESS (${parsed.remark}) بنواة $binInfo وتم تحويل بث الواي فاي بدون بروكسي!"
         } else {
             "⚠ اشتغل VLESS مع ملاحظة بالجدار الناري: ${r.output}"
         }
@@ -286,7 +333,7 @@ EOF
 
     fun stopXrayAndRules(): String {
         val cmd = """
-            killall libxray.so 2>/dev/null
+            killall hbox_xray libxray.so 2>/dev/null
             iptables -t nat -D OUTPUT -p tcp -j HBOX_VPN 2>/dev/null
             for IF in wlan0 ap0 swlan0 softap0; do
                 iptables -t nat -D PREROUTING -i ${'$'}IF -p tcp -j HBOX_VPN 2>/dev/null
@@ -303,16 +350,17 @@ EOF
     fun runDiagnostics(context: Context): String {
         val rootOk = hasRoot()
         val androidVer = runSu("getprop ro.build.version.release").output
+        val abi = runSu("getprop ro.product.cpu.abi").output
         val arch = runSu("uname -m").output
         val nets = runSu("ls /sys/class/net").output.replace("\n", " ")
         val curTtl = runSu("cat /proc/sys/net/ipv4/ip_default_ttl").output
-        val xrayExists = File(context.applicationInfo.nativeLibraryDir, "libxray.so").exists()
+        val assetsList = try { context.assets.list("")?.filter { it.startsWith("xray_") } ?: emptyList() } catch (_: Exception) { emptyList() }
         val xtTtl = runSu("iptables -t mangle -S POSTROUTING | grep -i ttl").output
         return buildString {
             appendLine("=== فحص جهاز التي في بوكس ===")
             appendLine("• صلاحية الروت: ${if (rootOk) "مفعّلة ✓" else "غير متوفرة ✗"}")
-            appendLine("• إصدار أندرويد: $androidVer | المعالج: $arch")
-            appendLine("• نواة VLESS (Xray): ${if (xrayExists) "مدمجة وجاهزة ✓" else "مفقودة ✗"}")
+            appendLine("• أندرويد: $androidVer | ABI: $abi | نواة: $arch")
+            appendLine("• نوى Xray المدمجة: ${assetsList.joinToString(", ").ifBlank { "مفقودة ✗" }}")
             appendLine("• الـ TTL الحالي بالنظام: $curTtl")
             appendLine("• واجهات الشبكة: $nets")
             appendLine("• قواعد TTL النشطة: ${xtTtl.ifBlank { "لا يوجد بعد" }}")

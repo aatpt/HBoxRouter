@@ -21,41 +21,41 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download Xray-core Android Binaries
+      - name: Download Xray-core Binaries (ARM64 + ARM32 into assets)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          rm -rf app/src/main/jniLibs
+          mkdir -p app/src/main/assets
           RELEASE_JSON=$(curl -sL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/XTLS/Xray-core/releases/latest)
-          ARM64_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="Xray-android-arm64-v8a.zip") | .browser_download_url')
-          ARM32_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="Xray-android-arm32-v7a.zip") | .browser_download_url')
 
-          if [ -n "$ARM64_URL" ] && [ "$ARM64_URL" != "null" ]; then
+          ARM64_URL=$(echo "$RELEASE_JSON" | jq -r '([.assets[] | select(.name=="Xray-android-arm64-v8a.zip")][0].browser_download_url) // ([.assets[] | select(.name=="Xray-linux-arm64-v8a.zip")][0].browser_download_url) // ""')
+          ARM32_URL=$(echo "$RELEASE_JSON" | jq -r '([.assets[] | select(.name=="Xray-linux-arm32-v7a.zip")][0].browser_download_url) // ([.assets[] | select(.name=="Xray-android-arm32-v7a.zip")][0].browser_download_url) // ""')
+
+          if [ -n "$ARM64_URL" ]; then
             echo "Downloading ARM64: $ARM64_URL"
             curl -fSL "$ARM64_URL" -o xray-arm64.zip
             unzip -o xray-arm64.zip xray -d tmp_arm64
-            mv tmp_arm64/xray app/src/main/jniLibs/arm64-v8a/libxray.so
-            chmod +x app/src/main/jniLibs/arm64-v8a/libxray.so
+            mv tmp_arm64/xray app/src/main/assets/xray_arm64
           fi
 
-          if [ -n "$ARM32_URL" ] && [ "$ARM32_URL" != "null" ]; then
+          if [ -n "$ARM32_URL" ]; then
             echo "Downloading ARM32: $ARM32_URL"
             curl -fSL "$ARM32_URL" -o xray-arm32.zip
             unzip -o xray-arm32.zip xray -d tmp_arm32
-            mv tmp_arm32/xray app/src/main/jniLibs/armeabi-v7a/libxray.so
-            chmod +x app/src/main/jniLibs/armeabi-v7a/libxray.so
+            mv tmp_arm32/xray app/src/main/assets/xray_arm32
           fi
 
           rm -rf xray-arm64.zip xray-arm32.zip tmp_arm64 tmp_arm32
-          ls -lh app/src/main/jniLibs/*/* || true
+          ls -lh app/src/main/assets/xray_*
 
       - name: Setup Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      - name: Build Debug APK
+      - name: Build Universal Debug APK
         run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
