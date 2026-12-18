@@ -3,21 +3,38 @@ package com.hbox.router
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
+import android.os.PowerManager
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action == Intent.ACTION_BOOT_COMPLETED || action == "android.intent.action.QUICKBOOT_POWERON") {
-            if (Prefs.getAutoBoot(context)) {
-                val svc = Intent(context, RouterService::class.java).apply {
-                    this.action = RouterService.ACTION_START
+        val isBootEvent = action == Intent.ACTION_BOOT_COMPLETED ||
+            action == "android.intent.action.QUICKBOOT_POWERON" ||
+            action == "com.htc.intent.action.QUICKBOOT_POWERON" ||
+            action == Intent.ACTION_MY_PACKAGE_REPLACED
+
+        if (!isBootEvent) return
+        if (!Prefs.getAutoBoot(context)) return
+
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HBoxRouter::BootWake")
+        try {
+            wl?.acquire(30_000L)
+            RouterService.startServiceCompat(context, RouterService.ACTION_BOOT_START)
+        } catch (_: Exception) {
+            // Fallback on strict Android 12+ background FGS restrictions: launch activity silently to kick off service
+            try {
+                val launch = Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra("autostart", true)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(svc)
-                } else {
-                    context.startService(svc)
-                }
+                context.startActivity(launch)
+            } catch (_: Exception) {
+            }
+        } finally {
+            try {
+                if (wl?.isHeld == true) wl.release()
+            } catch (_: Exception) {
             }
         }
     }

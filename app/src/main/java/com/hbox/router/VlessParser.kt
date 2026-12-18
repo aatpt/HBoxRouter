@@ -112,7 +112,6 @@ object VlessParser {
         val p = parse(rawUri)
 
         val root = JSONObject()
-
         root.put("log", JSONObject().put("loglevel", "warning"))
 
         val dnsObj = JSONObject()

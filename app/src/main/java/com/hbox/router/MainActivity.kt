@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -53,10 +52,22 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript("window.onNativeLog && window.onNativeLog($escaped);", null)
             }
         }
-        RouterService.onStateListener = { running ->
+        RouterService.onStateListener = { stateStr ->
             runOnUiThread {
-                webView.evaluateJavascript("window.onRunningChanged && window.onRunningChanged($running);", null)
+                webView.evaluateJavascript("window.onStateChanged && window.onStateChanged(${JSONObject.quote(stateStr)});", null)
             }
+        }
+
+        // If launched by BootReceiver/Magisk fallback OR autoBoot is enabled while stopped on cold boot
+        if (intent?.getBooleanExtra("autostart", false) == true && RouterService.currentState == "stopped") {
+            RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent?.getBooleanExtra("autostart", false) == true && RouterService.currentState == "stopped") {
+            RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)
         }
     }
 
@@ -69,7 +80,7 @@ class MainActivity : AppCompatActivity() {
             .put("autoBoot", Prefs.getAutoBoot(this))
             .put("vpnMode", Prefs.getVpnMode(this))
             .put("vlessUri", Prefs.getVlessUri(this))
-            .put("running", Prefs.isRunning(this))
+            .put("serviceState", RouterService.currentState)
             .put("logs", RouterService.getLogsSnapshot())
 
         webView.evaluateJavascript("window.hydrateState && window.hydrateState($state);", null)
@@ -111,9 +122,13 @@ class MainActivity : AppCompatActivity() {
                 Prefs.setPassword(this@MainActivity, o.optString("password", "12345678"))
                 Prefs.setTtl(this@MainActivity, o.optInt("ttl", 67))
                 Prefs.setAutoLan(this@MainActivity, o.optBoolean("autoLan", true))
-                Prefs.setAutoBoot(this@MainActivity, o.optBoolean("autoBoot", true))
+                val autoBoot = o.optBoolean("autoBoot", true)
+                Prefs.setAutoBoot(this@MainActivity, autoBoot)
                 Prefs.setVpnMode(this@MainActivity, o.optString("vpnMode", "vless"))
                 Prefs.setVlessUri(this@MainActivity, o.optString("vlessUri", ""))
+                ioScope.launch {
+                    RootEngine.installAutoStartPersistence(this@MainActivity, autoBoot) { }
+                }
             } catch (_: Exception) {
             }
         }
@@ -121,18 +136,18 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun toggleRouter(jsonStr: String) {
             saveSettings(jsonStr)
-            val intent = Intent(this@MainActivity, RouterService::class.java).apply {
-                action = if (Prefs.isRunning(this@MainActivity)) {
-                    RouterService.ACTION_STOP
-                } else {
-                    RouterService.ACTION_START
-                }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
+            val action = if (RouterService.currentState == "stopped") {
+                RouterService.ACTION_START
             } else {
-                startService(intent)
+                RouterService.ACTION_STOP
             }
+            RouterService.startServiceCompat(this@MainActivity, action)
+        }
+
+        @JavascriptInterface
+        fun restartRouter(jsonStr: String) {
+            saveSettings(jsonStr)
+            RouterService.startServiceCompat(this@MainActivity, RouterService.ACTION_RESTART)
         }
 
         @JavascriptInterface
@@ -147,7 +162,7 @@ class MainActivity : AppCompatActivity() {
         fun checkLanNow() {
             ioScope.launch {
                 RouterService.appendLog("🔌 جاري فحص وتنشيط منفذ الـ LAN (eth0)...")
-                RootEngine.detectAndPrepareLan(true) { RouterService.appendLog(it) }
+                RootEngine.detectAndPrepareLan(true, quiet = false) { RouterService.appendLog(it) }
             }
         }
 
@@ -190,13 +205,13 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun pullFromDownload() {
             ioScope.launch {
-                val findRes = RootEngine.su("ls -t /sdcard/Download/*.hbox /storage/emulated/0/Download/*.hbox 2>/dev/null | head -n1")
+                val findRes = RootEngine.su("ls -t /sdcard/Download/*.hbox /storage/emulated/0/Download/*.hbox 2>/dev/null | head -n1", 6)
                 val path = findRes.output.trim()
                 if (path.isEmpty()) {
                     RouterService.appendLog("⚠ لا يوجد أي ملف .hbox داخل مجلد Download")
                     return@launch
                 }
-                val content = RootEngine.su("cat \"$path\"").output.trim()
+                val content = RootEngine.su("cat \"$path\"", 6).output.trim()
                 try {
                     val vless = CryptoHbox.decrypt(content)
                     Prefs.setVlessUri(this@MainActivity, vless)
@@ -222,7 +237,7 @@ class MainActivity : AppCompatActivity() {
                     val dest = "/sdcard/Download/${safeName}.hbox"
                     val tmp = File(cacheDir, "${safeName}.hbox")
                     tmp.writeText(enc, Charsets.UTF_8)
-                    RootEngine.su("mkdir -p /sdcard/Download && cp \"${tmp.absolutePath}\" \"$dest\" && chmod 644 \"$dest\"")
+                    RootEngine.su("mkdir -p /sdcard/Download && cp \"${tmp.absolutePath}\" \"$dest\" && chmod 644 \"$dest\"", 8)
                     RouterService.appendLog("🔒 تم تشفير وحفظ الملف بنجاح: Download/${safeName}.hbox")
                 } catch (e: Exception) {
                     RouterService.appendLog("❌ فشل التشفير والحفظ: ${e.message}")

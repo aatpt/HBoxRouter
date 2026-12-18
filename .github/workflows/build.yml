@@ -1,4 +1,4 @@
-name: Build HBoxRouter LAN v2 APK
+name: Build HBoxRouter LAN v2.1 APK
 
 on:
   push:
@@ -42,7 +42,6 @@ jobs:
               done
             done
 
-            # Fallback: find latest v25 or v24 release from GitHub API
             API_URL="https://api.github.com/repos/XTLS/Xray-core/releases?per_page=50"
             for ARCH_FILE in "$@"; do
               URL=$(curl -s "$API_URL" | jq -r --arg name "$ARCH_FILE" '
@@ -80,10 +79,10 @@ jobs:
       - name: Prepare APK
         run: |
           ls -lh app/build/outputs/apk/debug/app-debug.apk
-          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-LAN-v2.apk
+          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-LAN-v2.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HBoxRouter-LAN-v2-APK
-          path: HBoxRouter-LAN-v2.apk
+          name: HBoxRouter-LAN-v2.1-APK
+          path: HBoxRouter-LAN-v2.1.apk

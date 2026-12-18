@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>H-Box Router LAN</title>
+<title>H-Box Router LAN v2.1</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
   body {
@@ -30,12 +30,16 @@
     background: #ef4444; box-shadow: 0 0 12px #ef4444;
     transition: all 0.25s;
   }
+  .dot.starting { background: #f59e0b; box-shadow: 0 0 14px #f59e0b; }
   .dot.on { background: #10b981; box-shadow: 0 0 14px #10b981; }
   .brand h1 { font-size: 20px; font-weight: 800; letter-spacing: 0.4px; }
   .brand small { color: #93c5fd; font-size: 13px; display: block; margin-top: 2px; }
   .status-pill {
     padding: 7px 14px; border-radius: 999px; font-weight: 700; font-size: 13px;
     border: 1px solid rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.16); color: #fca5a5;
+  }
+  .status-pill.starting {
+    border-color: rgba(245, 158, 11, 0.6); background: rgba(245, 158, 11, 0.18); color: #fde68a;
   }
   .status-pill.on {
     border-color: rgba(16, 185, 129, 0.6); background: rgba(16, 185, 129, 0.18); color: #6ee7b7;
@@ -119,16 +123,27 @@
     transition: transform 0.12s, box-shadow 0.15s;
   }
   button:active { transform: scale(0.98); }
-  .btn-main {
+  .actions-bottom {
     margin-top: auto;
-    padding: 14px;
-    font-size: 16px;
+    display: grid;
+    grid-template-columns: 1.45fr 0.75fr;
+    gap: 8px;
+  }
+  .btn-main {
+    padding: 13px 10px;
+    font-size: 15px;
     border-color: rgba(16, 185, 129, 0.8);
     background: linear-gradient(135deg, #059669, #10b981);
   }
   .btn-main.stop {
     border-color: rgba(244, 63, 94, 0.9);
     background: linear-gradient(135deg, #be123c, #f43f5e);
+  }
+  .btn-restart {
+    padding: 13px 8px;
+    font-size: 13px;
+    border-color: rgba(245, 158, 11, 0.75);
+    background: linear-gradient(135deg, #b45309, #d97706);
   }
   .btn-sub {
     background: rgba(15, 35, 72, 0.85);
@@ -163,8 +178,8 @@
   <div class="brand">
     <div id="statusDot" class="dot"></div>
     <div>
-      <h1>H-Box Router <span style="color:#38bdf8">LAN v2</span></h1>
-      <small>LAN (eth0) • TTL 67 • Xray v25 VLESS • بث بدون بروكسي</small>
+      <h1>H-Box Router <span style="color:#38bdf8">LAN v2.1</span></h1>
+      <small>تشغيل ذاتي بدون شاشة • مراقب 24/7 • LAN (eth0) • TTL 67 • Xray v25</small>
     </div>
   </div>
   <div id="statusPill" class="status-pill">متوقف</div>
@@ -200,11 +215,14 @@
     </button>
 
     <button class="switch-row" onclick="toggleSwitch('autoBoot')">
-      <span>تشغيل تلقائي 24 ساعة عند الإقلاع</span>
+      <span>تشغيل ذاتي + مراقب 24/7 عند الإقلاع</span>
       <div id="sw_autoBoot" class="toggle on"></div>
     </button>
 
-    <button id="mainBtn" class="btn-main" onclick="toggleRouter()">▶ تشغيل الراوتر والبث</button>
+    <div class="actions-bottom">
+      <button id="mainBtn" class="btn-main" onclick="toggleRouter()">▶ تشغيل الراوتر والبث</button>
+      <button class="btn-restart" onclick="restartRouter()">🔄 إعادة تشغيل</button>
+    </div>
   </div>
 
   <!-- Panel 2: VLESS / .hbox -->
@@ -250,30 +268,37 @@
         <button class="btn-mini" onclick="clearLog()">مسح</button>
       </div>
     </div>
-    <div id="logBox" class="log-box">جاهز للعمل عبر كيبل الـ LAN (eth0)...</div>
+    <div id="logBox" class="log-box">جاهز للعمل عبر كيبل الـ LAN (eth0) مع المراقب الذاتي 24/7...</div>
     <div class="hint">التنقل بالأسهم بالريموت • زر OK للتفعيل</div>
   </div>
 </div>
 
 <script>
-  const state = { autoLan: true, autoBoot: true, running: false };
+  const state = { autoLan: true, autoBoot: true, serviceState: 'stopped' };
 
   function updateSwitches() {
     document.getElementById('sw_autoLan').className = 'toggle' + (state.autoLan ? ' on' : '');
     document.getElementById('sw_autoBoot').className = 'toggle' + (state.autoBoot ? ' on' : '');
   }
 
-  function updateRunningUI(running) {
-    state.running = !!running;
+  function updateStateUI(s) {
+    state.serviceState = s || 'stopped';
     const dot = document.getElementById('statusDot');
     const pill = document.getElementById('statusPill');
     const btn = document.getElementById('mainBtn');
-    if (state.running) {
+
+    if (state.serviceState === 'running') {
       dot.className = 'dot on';
       pill.className = 'status-pill on';
-      pill.textContent = 'يعمل الآن 24/7';
+      pill.textContent = 'يعمل 24/7 (المراقب نشط)';
       btn.className = 'btn-main stop';
       btn.textContent = '⏹ إيقاف الراوتر والبث';
+    } else if (state.serviceState === 'starting') {
+      dot.className = 'dot starting';
+      pill.className = 'status-pill starting';
+      pill.textContent = 'جاري التشغيل / انتظار LAN...';
+      btn.className = 'btn-main stop';
+      btn.textContent = '⏹ إلغاء التشغيل';
     } else {
       dot.className = 'dot';
       pill.className = 'status-pill';
@@ -315,6 +340,10 @@
     if (window.HBox) HBox.toggleRouter(collectSettings());
   }
 
+  function restartRouter() {
+    if (window.HBox) HBox.restartRouter(collectSettings());
+  }
+
   function exportFile() {
     const uri = document.getElementById('vlessUri').value.trim();
     const name = document.getElementById('exportName').value.trim();
@@ -332,8 +361,8 @@
     box.scrollTop = box.scrollHeight;
   };
 
-  window.onRunningChanged = function(running) {
-    updateRunningUI(running);
+  window.onStateChanged = function(stateStr) {
+    updateStateUI(stateStr);
   };
 
   window.setVlessFromNative = function(vless) {
@@ -349,7 +378,7 @@
     state.autoLan = s.autoLan !== false;
     state.autoBoot = s.autoBoot !== false;
     updateSwitches();
-    updateRunningUI(s.running);
+    updateStateUI(s.serviceState || 'stopped');
     if (s.logs) {
       const box = document.getElementById('logBox');
       box.textContent = s.logs;

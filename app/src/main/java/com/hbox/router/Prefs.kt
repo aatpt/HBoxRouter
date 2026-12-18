@@ -30,7 +30,4 @@ object Prefs {
 
     fun getVlessUri(ctx: Context): String = sp(ctx).getString("vless_uri", DEFAULT_VLESS) ?: DEFAULT_VLESS
     fun setVlessUri(ctx: Context, v: String) = sp(ctx).edit().putString("vless_uri", v.trim()).apply()
-
-    fun isRunning(ctx: Context): Boolean = sp(ctx).getBoolean("is_running", false)
-    fun setRunning(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("is_running", v).apply()
 }

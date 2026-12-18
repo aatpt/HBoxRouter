@@ -11,8 +11,8 @@ android {
         applicationId = "com.hbox.router"
         minSdk = 21
         targetSdk = 34
-        versionCode = 20
-        versionName = "2.0-LAN"
+        versionCode = 21
+        versionName = "2.1-LAN-Auto"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
