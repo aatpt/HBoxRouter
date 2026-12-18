@@ -58,7 +58,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // If launched by BootReceiver/Magisk fallback OR autoBoot is enabled while stopped on cold boot
         if (intent?.getBooleanExtra("autostart", false) == true && RouterService.currentState == "stopped") {
             RouterService.startServiceCompat(this, RouterService.ACTION_BOOT_START)
         }
@@ -170,7 +169,7 @@ class MainActivity : AppCompatActivity() {
         fun testInternetNow() {
             ioScope.launch {
                 RouterService.appendLog("🌐 جاري فحص اتصال الإنترنت...")
-                RootEngine.testInternet { RouterService.appendLog(it) }
+                RootEngine.testInternet(this@MainActivity) { RouterService.appendLog(it) }
             }
         }
 

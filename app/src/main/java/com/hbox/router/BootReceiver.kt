@@ -9,12 +9,23 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         val isBootEvent = action == Intent.ACTION_BOOT_COMPLETED ||
+            action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
             action == "android.intent.action.QUICKBOOT_POWERON" ||
             action == "com.htc.intent.action.QUICKBOOT_POWERON" ||
             action == Intent.ACTION_MY_PACKAGE_REPLACED
 
         if (!isBootEvent) return
-        if (!Prefs.getAutoBoot(context)) return
+
+        // Avoid running twice if both LOCKED_BOOT_COMPLETED and BOOT_COMPLETED arrive
+        if (RouterService.currentState != "stopped") return
+
+        val autoBoot = try {
+            Prefs.getAutoBoot(context)
+        } catch (_: Exception) {
+            // Device-encrypted storage during LOCKED_BOOT_COMPLETED -> wait for BOOT_COMPLETED
+            return
+        }
+        if (!autoBoot) return
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HBoxRouter::BootWake")
@@ -22,7 +33,6 @@ class BootReceiver : BroadcastReceiver() {
             wl?.acquire(30_000L)
             RouterService.startServiceCompat(context, RouterService.ACTION_BOOT_START)
         } catch (_: Exception) {
-            // Fallback on strict Android 12+ background FGS restrictions: launch activity silently to kick off service
             try {
                 val launch = Intent(context, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

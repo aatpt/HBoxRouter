@@ -9,6 +9,8 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -35,10 +37,8 @@ object RootEngine {
     private const val XRAY_TMP_BIN = "/data/local/tmp/hbox_xray"
     private const val HOSTAPD_CFG = "/data/local/tmp/hbox_hostapd.conf"
     private const val MAGISK_BOOT_SCRIPT = "/data/adb/service.d/99_hbox_router_boot.sh"
+    const val BOOT_LOG = "/data/local/tmp/hbox_boot.log"
 
-    /**
-     * Non-hanging root shell executor with merged stdout/stderr and hard timeout (API 21+ safe).
-     */
     fun su(command: String, timeoutSec: Long = 15L): ShellResult {
         var proc: Process? = null
         return try {
@@ -98,10 +98,6 @@ object RootEngine {
         return r.code == 0 && r.output.contains("uid=0")
     }
 
-    /**
-     * Whitelist app from Android Doze/Background limits AND install Magisk/KernelSU boot script if available.
-     * Ensures headless TV Box auto-starts reliably on power-on without HDMI or manual clicks.
-     */
     fun installAutoStartPersistence(ctx: Context, enable: Boolean, log: (String) -> Unit) {
         val pkg = ctx.packageName
         if (!enable) {
@@ -110,19 +106,20 @@ object RootEngine {
         }
         val script = """
             dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1
+            cmd appops set $pkg SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
             cmd appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1
             cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
             cmd appops set $pkg START_FOREGROUND allow >/dev/null 2>&1
+            cmd appops set $pkg AUTO_START allow >/dev/null 2>&1
             pm set-app-standby-bucket $pkg active >/dev/null 2>&1
 
             if [ -d /data/adb/service.d ]; then
                 cat << 'BOOTSCRIPT' > $MAGISK_BOOT_SCRIPT
 #!/system/bin/sh
-# Auto-start HBoxRouter LAN headless on TV Box boot
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
     sleep 2
 done
-sleep 12
+sleep 10
 am start-foreground-service -n $pkg/.RouterService -a com.hbox.router.BOOT_START >/dev/null 2>&1 || \
 am startservice -n $pkg/.RouterService -a com.hbox.router.BOOT_START >/dev/null 2>&1 || \
 am start -n $pkg/.MainActivity --ez autostart true >/dev/null 2>&1
@@ -136,9 +133,9 @@ BOOTSCRIPT
 
         val r = su(script, 10)
         if (r.output.contains("MAGISK_HOOK=OK")) {
-            log("✓ تم تفعيل التشغيل التلقائي المزدوج (نظام + Magisk boot hook) بدون الحاجة للشاشة")
+            log("✓ تم تفعيل التشغيل الذاتي (صلاحيات النظام + Magisk boot)")
         } else {
-            log("✓ تم استثناء التطبيق من توفير الطاقة وتفعيل التشغيل التلقائي عند الإقلاع")
+            log("✓ تم تفعيل التشغيل الذاتي وصلاحيات الخلفية بدون شاشة")
         }
     }
 
@@ -226,7 +223,7 @@ BOOTSCRIPT
                 fi
                 if [ -n "${'$'}GW" ]; then
                     if ! ip route show table main 2>/dev/null | grep -q "^default "; then
-                        ip route replace default via "${'$'}GW" dev "${'$'}LAN_IF" >/dev/null 2>&1
+                        ip route replace default via "${'$'}GW" dev "${'$'}LAN_IF" onlink >/dev/null 2>&1
                     fi
                 fi
                 echo "CARRIER=${'$'}CARRIER"
@@ -320,7 +317,6 @@ BOOTSCRIPT
             6
         )
 
-        // Reset any half-stuck softap first so fresh start always broadcasts cleanly
         su("cmd wifi stop-softap >/dev/null 2>&1", 6)
         Thread.sleep(600)
 
@@ -335,7 +331,6 @@ BOOTSCRIPT
             Thread.sleep(1500)
         }
 
-        // Wait up to 4 seconds for AP interface to get its IP
         var apIf = ""
         if (softApSuccess) {
             for (attempt in 1..8) {
@@ -361,7 +356,6 @@ BOOTSCRIPT
             }
         }
 
-        // Fallback to hostapd + dnsmasq ONLY if system softap failed (strictly closing all FDs so su NEVER hangs!)
         if (apIf.isEmpty()) {
             log("ℹ محاولة تشغيل نقطة الاتصال عبر hostapd...")
             apIf = "wlan0"
@@ -453,7 +447,6 @@ EOF
         val mode = Prefs.getVpnMode(ctx)
         val autoLan = Prefs.getAutoLan(ctx)
 
-        // Ensure auto-start persistence & battery whitelist
         installAutoStartPersistence(ctx, Prefs.getAutoBoot(ctx), log)
 
         // 1. Apply TTL
@@ -511,7 +504,7 @@ EOF
                     8
                 )
 
-                Thread.sleep(1500)
+                Thread.sleep(1400)
                 val xrayLogContent = su("cat $XRAY_LOG 2>/dev/null", 5).output.trim()
 
                 if (!isXrayAlive() || xrayLogContent.contains("Failed to start", ignoreCase = true)) {
@@ -540,23 +533,20 @@ EOF
                     iptables -A HBOX_IN -i $apIf -p udp --dport 67:68 -j ACCEPT
                     iptables -I INPUT 1 -j HBOX_IN
 
-                    # Hotspot clients (PREROUTING on apIf) - never loops Xray's own OUTPUT traffic!
+                    # Hotspot clients (PREROUTING on apIf) - redirects ALL client DNS & TCP into Xray
                     iptables -t nat -N HBOX_PRE 2>/dev/null || iptables -t nat -F HBOX_PRE
                     iptables -t nat -A HBOX_PRE -p udp --dport 53 -j REDIRECT --to-ports 1053
                     iptables -t nat -A HBOX_PRE -p tcp --dport 53 -j REDIRECT --to-ports 1053
                     for net in 0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
                         iptables -t nat -A HBOX_PRE -d ${'$'}net -j RETURN
                     done
+                    $bypassServerLines
                     iptables -t nat -A HBOX_PRE -p tcp -j REDIRECT --to-ports 12345
                     iptables -t nat -I PREROUTING 1 -i $apIf -j HBOX_PRE
 
-                    # TV Box local apps (OUTPUT) - enable ONLY when mark 255 works OR server IP is known (prevents any loop!)
-                    iptables -t nat -N HBOX_OUT 2>/dev/null || iptables -t nat -F HBOX_OUT
-                    MARK_OK=0
-                    if iptables -t nat -A HBOX_OUT -m mark --mark 255 -j RETURN 2>/dev/null; then
-                        MARK_OK=1
-                    fi
-                    if [ "${'$'}MARK_OK" = "1" ] || [ "$hasResolvedIp" = "1" ]; then
+                    # TV Box local apps (OUTPUT) - ONLY when server IP is resolved & bypassed (no mark=255 needed!)
+                    if [ "$hasResolvedIp" = "1" ]; then
+                        iptables -t nat -N HBOX_OUT 2>/dev/null || iptables -t nat -F HBOX_OUT
                         iptables -t nat -A HBOX_OUT -d 127.0.0.0/8 -j RETURN
                         $bypassServerLines
                         iptables -t nat -A HBOX_OUT -p udp --dport 53 -j REDIRECT --to-ports 1053
@@ -568,7 +558,7 @@ EOF
                         iptables -t nat -I OUTPUT 1 -j HBOX_OUT
                     fi
 
-                    # Drop QUIC (UDP 443) so clients use TCP over VLESS immediately
+                    # Drop QUIC (UDP 443) so clients immediately use TCP over VLESS
                     iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
                     iptables -A HBOX_FWD -i $apIf -p udp --dport 443 -j DROP
                     iptables -A HBOX_FWD -i $apIf -o $lanIf -j ACCEPT
@@ -576,7 +566,6 @@ EOF
                     iptables -I FORWARD 1 -j HBOX_FWD
 
                     iptables -t nat -C POSTROUTING -o $lanIf -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o $lanIf -j MASQUERADE
-                    echo "MARK_OK=${'$'}MARK_OK"
                 """.trimIndent()
 
                 su(fwScript, 12)
@@ -624,7 +613,7 @@ EOF
         }
     }
 
-    fun testInternet(log: (String) -> Unit) {
+    fun testInternet(ctx: Context, log: (String) -> Unit) {
         try {
             val start = System.currentTimeMillis()
             val conn = URL("http://cp.cloudflare.com/generate_204").openConnection() as HttpURLConnection
@@ -635,12 +624,31 @@ EOF
             val ms = System.currentTimeMillis() - start
             conn.disconnect()
             if (code in 200..399) {
-                log("🌐 فحص الإنترنت: ممتاز! متصل ويعمل (${ms}ms)")
+                log("🌐 فحص الإنترنت: ممتاز! متصل ويعمل عبر VLESS (${ms}ms)")
+                return
             } else {
                 log("⚠ فحص الإنترنت: استجابة غير متوقعة (HTTP $code)")
             }
         } catch (e: Exception) {
-            log("❌ فحص الإنترنت: لا يوجد اتصال حالياً (${e.message})")
+            log("❌ فحص الإنترنت: فشل الاتصال (${e.message})")
+        }
+
+        // Deep diagnostic when internet test fails: check direct TCP to VLESS server + last Xray log lines
+        try {
+            val parsed = VlessParser.parse(Prefs.getVlessUri(ctx))
+            val s = Socket()
+            val t0 = System.currentTimeMillis()
+            s.connect(InetSocketAddress(parsed.address, parsed.port), 4000)
+            val ms = System.currentTimeMillis() - t0
+            s.close()
+            log("ℹ اتصال TCP المباشر بالسيرفر (${parsed.address}:${parsed.port}): ناجح (${ms}ms)")
+        } catch (e: Exception) {
+            log("❌ اتصال TCP المباشر بالسيرفر فشل: ${e.message}")
+        }
+
+        val xrayTail = su("tail -n 6 $XRAY_LOG 2>/dev/null", 5).output.trim()
+        if (xrayTail.isNotEmpty()) {
+            log("📋 آخر سجل نواة Xray:\n$xrayTail")
         }
     }
 
@@ -659,8 +667,8 @@ EOF
             echo "TTL الحالي: ${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null)"
             echo "واجهات الشبكة:"
             ip -4 -o addr show 2>/dev/null | awk '{print "  - " ${'$'}2 ": " ${'$'}4}'
-            echo "بوابة LAN:"
-            ip route show table all 2>/dev/null | grep "default via" | head -n3
+            echo "سجل Xray:"
+            tail -n 5 $XRAY_LOG 2>/dev/null
             """.trimIndent(),
             8
         ).output

@@ -114,15 +114,18 @@ object VlessParser {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "warning"))
 
+        // DNS over TCP routed through VLESS proxy (works even when UDP 53 is blocked on server/SIM!)
         val dnsObj = JSONObject()
         if (!resolvedServerIp.isNullOrBlank() && resolvedServerIp != p.address) {
             dnsObj.put("hosts", JSONObject().put(p.address, resolvedServerIp))
         }
-        dnsObj.put("servers", JSONArray().put("8.8.8.8").put("1.1.1.1"))
+        dnsObj.put("queryStrategy", "UseIPv4")
+        dnsObj.put("servers", JSONArray().put("tcp://8.8.8.8").put("tcp://1.1.1.1"))
         root.put("dns", dnsObj)
 
         val inbounds = JSONArray()
 
+        // Transparent TCP redirect inbound for hotspot + TV Box
         val redirIn = JSONObject()
             .put("tag", "redir-in")
             .put("port", 12345)
@@ -138,6 +141,7 @@ object VlessParser {
             )
         inbounds.put(redirIn)
 
+        // Transparent DNS inbound (intercepts client UDP/TCP port 53 -> resolves over TCP through VLESS!)
         val dnsIn = JSONObject()
             .put("tag", "dns-in")
             .put("port", 1053)
@@ -166,11 +170,12 @@ object VlessParser {
             .put("port", p.port)
             .put("users", JSONArray().put(userObj))
 
+        // IMPORTANT: NO sockopt.mark here! Android netd ip-rules reject custom SO_MARK values
+        // with "32000: from all unreachable". Server IP is explicitly bypassed in iptables HBOX_OUT instead.
         val streamSettings = JSONObject()
             .put("network", p.type)
             .put("security", p.security)
             .put("sockopt", JSONObject()
-                .put("mark", 255)
                 .put("tcpKeepAliveIdle", 60)
             )
 
@@ -203,7 +208,7 @@ object VlessParser {
                 val wsObj = JSONObject().put("path", p.path)
                 val wsHost = p.host.ifBlank { p.sni }
                 if (wsHost.isNotBlank()) {
-                    wsObj.put("headers", JSONObject().put("Host", wsHost))
+                    wsObj.put("host", wsHost)
                 }
                 streamSettings.put("wsSettings", wsObj)
             }
@@ -221,6 +226,7 @@ object VlessParser {
             }
         }
 
+        // First outbound = default ("proxy")
         val proxyOutbound = JSONObject()
             .put("tag", "proxy")
             .put("protocol", "vless")
@@ -228,12 +234,15 @@ object VlessParser {
             .put("streamSettings", streamSettings)
         outbounds.put(proxyOutbound)
 
+        // DNS outbound converts client UDP/TCP DNS queries into TCP DNS queries routed through "proxy"
+        val dnsOutbound = JSONObject()
+            .put("tag", "dns-out")
+            .put("protocol", "dns")
+        outbounds.put(dnsOutbound)
+
         val directOutbound = JSONObject()
             .put("tag", "direct")
             .put("protocol", "freedom")
-            .put("streamSettings", JSONObject()
-                .put("sockopt", JSONObject().put("mark", 255))
-            )
         outbounds.put(directOutbound)
 
         val blockOutbound = JSONObject()
@@ -254,7 +263,7 @@ object VlessParser {
             .put(JSONObject()
                 .put("type", "field")
                 .put("inboundTag", JSONArray().put("dns-in"))
-                .put("outboundTag", "proxy")
+                .put("outboundTag", "dns-out")
             )
             .put(JSONObject()
                 .put("type", "field")

@@ -30,7 +30,6 @@ class RouterService : Service() {
         private const val CHANNEL_ID = "hbox_router_channel"
         private const val NOTIF_ID = 6701
 
-        // Live in-memory states: "stopped", "starting", "running"
         @Volatile
         var currentState: String = "stopped"
 
@@ -120,7 +119,7 @@ class RouterService : Service() {
             ACTION_BOOT_START -> {
                 startForeground(NOTIF_ID, buildNotification("تشغيل تلقائي بعد الإقلاع... بانتظار الـ LAN"))
                 acquireWakeLock()
-                launchWatchdog(initialBootDelayMs = 10_000L, forceRestart = false)
+                launchWatchdog(initialBootDelayMs = 8_000L, forceRestart = false)
             }
 
             else -> {
@@ -132,12 +131,6 @@ class RouterService : Service() {
         return START_STICKY
     }
 
-    /**
-     * Self-healing 24/7 Watchdog:
-     * 1. Waits cleanly for root + LAN IP (handles SIM router taking 60-90s after power cut!).
-     * 2. Starts Hotspot + Xray + TTL 67 + iptables.
-     * 3. Checks every 20s: if Hotspot drops, Xray crashes, LAN IP changes, or TTL resets -> auto-heals!
-     */
     private fun launchWatchdog(initialBootDelayMs: Long, forceRestart: Boolean) {
         if (!forceRestart && watchdogJob?.isActive == true) {
             return
@@ -147,7 +140,7 @@ class RouterService : Service() {
         watchdogJob = scope.launch {
             setState("starting")
             if (initialBootDelayMs > 0) {
-                appendLog("🚀 إقلاع تلقائي بدون شاشة — انتظار ${initialBootDelayMs / 1000} ثواني لاستقرار النظام والراوتر...")
+                appendLog("🚀 إقلاع تلقائي بدون شاشة — انتظار ${initialBootDelayMs / 1000} ثواني لاستقرار النظام...")
                 delay(initialBootDelayMs)
             }
 
@@ -171,13 +164,11 @@ class RouterService : Service() {
                         val ssid = Prefs.getSsid(this@RouterService)
                         updateNotif("يعمل 24/7 • $ssid • TTL ${started.ttl} • LAN ${started.lanIp}")
                     } else {
-                        // Never give up! Retry every 10 seconds until SIM router gives LAN IP
                         delay(10_000L)
                         continue
                     }
                 }
 
-                // Healthy check every 20 seconds
                 delay(20_000L)
                 if (!isActive) break
 
@@ -187,34 +178,30 @@ class RouterService : Service() {
                     quiet = true
                 ) { }
 
-                // Check 1: Did LAN lose IP or change IP (SIM router rebooted)?
                 if (lanNow.ip.isBlank()) {
-                    appendLog("⚠ انقطع الـ LAN مؤقتاً (ربما إعادة تشغيل راوتر الشريحة) — بانتظار عودته...")
+                    appendLog("⚠ انقطع الـ LAN مؤقتاً — بانتظار عودة راوتر الشريحة...")
                     updateNotif("بانتظار عودة اتصال الـ LAN...")
                     session = null
                     continue
                 }
                 if (lanNow.ip != cur.lanIp) {
-                    appendLog("🔄 تغيّر IP الـ LAN (${cur.lanIp} ← ${lanNow.ip}) — جاري إعادة التهيئة تلقائياً...")
+                    appendLog("🔄 تغيّر IP الـ LAN (${cur.lanIp} ← ${lanNow.ip}) — إعادة تهيئة تلقائية...")
                     session = null
                     continue
                 }
 
-                // Check 2: Is Wi-Fi Hotspot still up?
                 if (!RootEngine.isHotspotAlive(cur.apIf)) {
-                    appendLog("⚠ توقفت شبكة الواي فاي (${cur.apIf}) — جاري إعادة تشغيل البث تلقائياً...")
+                    appendLog("⚠ توقفت شبكة الواي فاي (${cur.apIf}) — إعادة تشغيل البث تلقائياً...")
                     session = null
                     continue
                 }
 
-                // Check 3: Is Xray still alive (when in VLESS mode)?
                 if (cur.mode == "vless" && !RootEngine.isXrayAlive()) {
-                    appendLog("⚠ توقفت نواة VLESS — جاري إعادة تشغيلها تلقائياً...")
+                    appendLog("⚠ توقفت نواة VLESS — إعادة تشغيلها تلقائياً...")
                     session = null
                     continue
                 }
 
-                // Check 4: Keep TTL locked at 67
                 if (RootEngine.getCurrentTtl() != cur.ttl) {
                     RootEngine.applyTtl(cur.ttl) { appendLog(it) }
                 }
