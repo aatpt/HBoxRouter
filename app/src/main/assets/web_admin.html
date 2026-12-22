@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>H-Box Router PRO MAX v4 • لوحة التحكم</title>
+<title>H-Box Router PRO MAX v5 • لوحة التحكم</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
   body {
@@ -168,7 +168,7 @@
 
 <div class="topbar">
   <div class="brand">
-    <h1>H-Box <span>PRO MAX v4</span></h1>
+    <h1>H-Box <span>PRO MAX v5</span></h1>
     <small>تحكم كامل بدون قطع الواي فاي • ملفات حيدر عادل</small>
   </div>
   <div id="topStatus" class="pill">جاري الاتصال...</div>
@@ -179,7 +179,7 @@
   <div class="stats-grid">
     <div class="stat">
       <small>تردد البث الفعلي</small>
-      <strong id="stBand" class="gold">--</strong>
+      <strong id="stBand" class="gold ltr" style="display:inline-block;">--</strong>
     </div>
     <div class="stat">
       <small>TTL • نفق ببجي UDP</small>
@@ -494,6 +494,7 @@
       const pill = document.getElementById('topStatus');
       pill.className = 'pill';
       if (data.serviceState === 'running') { pill.classList.add('on'); pill.textContent = 'يعمل 24/7'; }
+      else if (data.serviceState === 'waiting_lan') { pill.classList.add('starting'); pill.textContent = 'البث شغّال • بانتظار LAN'; }
       else if (data.serviceState === 'standby') { pill.classList.add('standby'); pill.textContent = 'Wi-Fi شغّال • VPN متوقف'; }
       else if (data.serviceState === 'starting') { pill.classList.add('starting'); pill.textContent = 'جاري التشغيل...'; }
       else { pill.textContent = 'متوقف'; }

@@ -25,7 +25,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 val ss = ServerSocket(port, 32, InetAddress.getByName("0.0.0.0"))
                 ss.reuseAddress = true
                 serverSocket = ss
-                RouterService.appendLog("🌐 لوحة التحكم بالمتصفح (PRO MAX v4) شغالة على المنفذ $port")
+                RouterService.appendLog("🌐 لوحة التحكم بالمتصفح (PRO MAX v5) شغالة على المنفذ $port")
                 while (running) {
                     val client = try {
                         ss.accept()
@@ -123,7 +123,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 val autoBootInfo = RootEngine.getAutoBootStatus(ctx)
                 JSONObject()
                     .put("ok", true)
-                    .put("version", "4.0-PRO-MAX")
+                    .put("version", "5.0-PRO-MAX")
                     .put("serviceState", RouterService.currentState)
                     .put("settings", Prefs.exportAllToJson(ctx))
                     .put("telemetry", telemetry)
@@ -169,7 +169,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 try {
                     val item = Prefs.addOrUpdateServer(ctx, raw, name)
                     RouterService.appendLog("🌐 تم إضافة سيرفر من المتصفح: ${item.optString("name")}")
-                    if (hotApply && (RouterService.currentState == "running" || RouterService.currentState == "standby")) {
+                    if (hotApply && (RouterService.currentState == "running" || RouterService.currentState == "standby" || RouterService.currentState == "waiting_lan")) {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
                     }
                     JSONObject().put("ok", true).put("server", item).put("message", "تمت الإضافة والتفعيل بدون قطع الواي فاي ⚡")
@@ -185,7 +185,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                     JSONObject().put("ok", false).put("error", "الرابط فارغ")
                 } else {
                     Prefs.setVlessUri(ctx, uri)
-                    if (RouterService.currentState == "running" || RouterService.currentState == "standby") {
+                    if (RouterService.currentState == "running" || RouterService.currentState == "standby" || RouterService.currentState == "waiting_lan") {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
                         JSONObject().put("ok", true).put("message", "⚡ تم تبديل وتفعيل السيرفر فوراً بدون قطع الواي فاي!")
                     } else {
@@ -261,7 +261,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                     }
                     "pull_download" -> {
                         val res = RootEngine.pullHboxFromDownload(ctx) { RouterService.appendLog(it) }
-                        if (res.optBoolean("ok") && (RouterService.currentState == "running" || RouterService.currentState == "standby")) {
+                        if (res.optBoolean("ok") && (RouterService.currentState == "running" || RouterService.currentState == "standby" || RouterService.currentState == "waiting_lan")) {
                             RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
                         }
                         res.put("message", if (res.optBoolean("ok")) "📥 تم سحب وتفعيل ${res.optString("file")} بدون قطع الواي فاي!" else res.optString("error"))

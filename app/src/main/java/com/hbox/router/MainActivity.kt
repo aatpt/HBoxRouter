@@ -71,6 +71,11 @@ class MainActivity : AppCompatActivity() {
         triggerAutoStartIfNeeded("HomeLaunch")
     }
 
+    override fun onResume() {
+        super.onResume()
+        triggerAutoStartIfNeeded("HomeResume")
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         triggerAutoStartIfNeeded("HomeIntent")
@@ -150,7 +155,7 @@ class MainActivity : AppCompatActivity() {
                 Prefs.setVpnMode(this@MainActivity, o.optString("vpnMode", "vless"))
                 Prefs.setVlessUri(this@MainActivity, o.optString("vlessUri", ""))
                 ioScope.launch {
-                    RootEngine.installAutoStartPersistence(this@MainActivity, autoBoot) { RouterService.appendLog(it) }
+                    RootEngine.installAutoStartPersistence(this@MainActivity, autoBoot, quiet = true) { RouterService.appendLog(it) }
                 }
             } catch (_: Exception) {}
         }

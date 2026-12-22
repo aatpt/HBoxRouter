@@ -313,7 +313,7 @@ object RootEngine {
      * 7) Multi-path Root Boot Hooks: Magisk (/data/adb/service.d), SuperSU (/su/su.d, /system/su.d), init.d (/system/etc/init.d),
      *    and Factory-Rooted TV Box install-recovery.sh (/vendor/bin or /system/bin)!
      */
-    fun installAutoStartPersistence(ctx: Context, enable: Boolean, log: (String) -> Unit) {
+    fun installAutoStartPersistence(ctx: Context, enable: Boolean, quiet: Boolean = false, log: (String) -> Unit) {
         val pkg = ctx.packageName
         val homeComp = "$pkg/$pkg.MainActivity"
         val svcComp = "$pkg/$pkg.RouterService"
@@ -321,7 +321,7 @@ object RootEngine {
 
         Prefs.syncToDirectBoot(ctx)
 
-        // Layer 3: Periodic Persisted JobScheduler (NEVER expires before reboot!)
+        // Periodic Persisted JobScheduler (survives every reboot)
         try {
             val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
             if (js != null) {
@@ -349,7 +349,6 @@ FLAG=${'$'}(cat $AUTOBOOT_FLAG_FILE 2>/dev/null)
 
 echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Root boot daemon started" >> $BOOT_TRACE_LOG
 
-# Wait for Android boot_completed (max 90s)
 W=0
 while [ "${'$'}(getprop sys.boot_completed)" != "1" ] && [ "${'$'}W" -lt 45 ]; do
     sleep 2
@@ -357,18 +356,17 @@ while [ "${'$'}(getprop sys.boot_completed)" != "1" ] && [ "${'$'}W" -lt 45 ]; d
 done
 sleep 6
 
-# Unblock background execution for H-Box Router
 dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1
 cmd appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1
 cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
 cmd appops set $pkg START_FOREGROUND allow >/dev/null 2>&1
 cmd appops set $pkg AUTO_START allow >/dev/null 2>&1
+cmd appops set $pkg BOOT_COMPLETED allow >/dev/null 2>&1
 am set-inactive $pkg false >/dev/null 2>&1
 pm set-app-standby-bucket $pkg active >/dev/null 2>&1
 
-# Retry loop up to 8 times until WebAdmin port 8080 (0x1F90) is listening!
 TRY=1
-while [ "${'$'}TRY" -le 8 ]; do
+while [ "${'$'}TRY" -le 10 ]; do
     if grep -q ':1F90 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
         echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Confirmed port 8080 UP (try ${'$'}TRY)" >> $BOOT_TRACE_LOG
         exit 0
@@ -401,7 +399,7 @@ DAEMON_EOF
             if [ -d /data/adb/service.d ]; then
                 printf '#!/system/bin/sh\n%s\n' "$hookLine" > $MAGISK_BOOT_SCRIPT
                 chmod 755 $MAGISK_BOOT_SCRIPT
-                HOOKS="${'$'}HOOKS Magisk(service.d)"
+                HOOKS="${'$'}HOOKS Magisk"
             fi
 
             # Hook B: SuperSU su.d
@@ -412,7 +410,18 @@ DAEMON_EOF
                 fi
             done
 
-            # Hook C: init.d
+            # Hook C: /data/local/userinit.sh (Cyanogen/Lineage/AOSP TV Box init hook)
+            if [ -w /data/local ]; then
+                if ! grep -q "HBOX_AUTOBOOT_START" /data/local/userinit.sh 2>/dev/null; then
+                    printf '\n# HBOX_AUTOBOOT_START\n[ -x "%s" ] && %s\n# HBOX_AUTOBOOT_END\n' "$BOOT_DAEMON_SCRIPT" "$hookLine" >> /data/local/userinit.sh 2>/dev/null
+                    chmod 755 /data/local/userinit.sh 2>/dev/null
+                fi
+                if grep -q "HBOX_AUTOBOOT_START" /data/local/userinit.sh 2>/dev/null; then
+                    HOOKS="${'$'}HOOKS userinit"
+                fi
+            fi
+
+            # Hook D: init.d
             if [ -d /system/etc/init.d ]; then
                 (printf '#!/system/bin/sh\n%s\n' "$hookLine" > /system/etc/init.d/99_hbox_router_boot 2>/dev/null || \
                  (mount -o rw,remount /system 2>/dev/null; printf '#!/system/bin/sh\n%s\n' "$hookLine" > /system/etc/init.d/99_hbox_router_boot 2>/dev/null; mount -o ro,remount /system 2>/dev/null))
@@ -422,8 +431,8 @@ DAEMON_EOF
                 fi
             fi
 
-            # Hook D: Factory-Rooted TV Box install-recovery.sh (/vendor/bin or /system/bin)
-            for IR in /vendor/bin/install-recovery.sh /system/bin/install-recovery.sh; do
+            # Hook E: Factory-Rooted TV Box install-recovery.sh & preinstall.sh
+            for IR in /vendor/bin/install-recovery.sh /system/bin/install-recovery.sh /vendor/bin/preinstall.sh /system/bin/preinstall.sh; do
                 if [ -f "${'$'}IR" ]; then
                     if ! grep -q "HBOX_AUTOBOOT_START" "${'$'}IR" 2>/dev/null; then
                         PART="/system"
@@ -435,7 +444,7 @@ DAEMON_EOF
                         mount -o ro,remount "${'$'}PART" 2>/dev/null
                     fi
                     if grep -q "HBOX_AUTOBOOT_START" "${'$'}IR" 2>/dev/null; then
-                        HOOKS="${'$'}HOOKS install-recovery"
+                        HOOKS="${'$'}HOOKS sys-boot"
                         break
                     fi
                 fi
@@ -450,6 +459,11 @@ DAEMON_EOF
                 echo "${'$'}CUR_HOME" > $ORIG_HOME_FILE
             fi
 
+            pm enable $pkg/$pkg.BootReceiver >/dev/null 2>&1
+            pm enable $pkg/$pkg.RouterService >/dev/null 2>&1
+            pm enable $pkg/$pkg.BootJobService >/dev/null 2>&1
+            pm enable $pkg/$pkg.AutoStartAccessibilityService >/dev/null 2>&1
+
             cmd role add-role-holder --user 0 android.app.role.HOME $pkg >/dev/null 2>&1
             cmd role add-role-holder android.app.role.HOME $pkg >/dev/null 2>&1
             cmd package set-home-activity $homeComp >/dev/null 2>&1
@@ -461,6 +475,7 @@ DAEMON_EOF
             cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
             cmd appops set $pkg START_FOREGROUND allow >/dev/null 2>&1
             cmd appops set $pkg AUTO_START allow >/dev/null 2>&1
+            cmd appops set $pkg BOOT_COMPLETED allow >/dev/null 2>&1
             am set-inactive $pkg false >/dev/null 2>&1
             pm set-app-standby-bucket $pkg active >/dev/null 2>&1
 
@@ -483,13 +498,15 @@ DAEMON_EOF
         """.trimIndent()
 
         val r = su(script, 14)
-        val hooksLine = r.output.lines().firstOrNull { it.startsWith("HOOKS=") }?.removePrefix("HOOKS=")?.trim().orEmpty()
-        val homeOk = r.output.contains("ACTIVE_HOME=$pkg")
-        val parts = mutableListOf("DirectBoot+Job")
-        if (hooksLine.isNotBlank()) parts.add("Root: $hooksLine")
-        if (homeOk) parts.add("HOME")
-        parts.add("Accessibility")
-        log("🚀 تم تفعيل الإقلاع الذاتي PRO MAX v4 (${parts.joinToString(" + ")})")
+        if (!quiet) {
+            val hooksLine = r.output.lines().firstOrNull { it.startsWith("HOOKS=") }?.removePrefix("HOOKS=")?.trim().orEmpty()
+            val homeOk = r.output.contains("ACTIVE_HOME=$pkg")
+            val parts = mutableListOf("DirectBoot+Job")
+            if (hooksLine.isNotBlank()) parts.add("Root:$hooksLine")
+            if (homeOk) parts.add("HOME")
+            parts.add("Accessibility")
+            log("🚀 تم تفعيل الإقلاع الذاتي PRO MAX v5 (${parts.joinToString(" + ")})")
+        }
     }
 
     fun restoreOriginalLauncher(ctx: Context, log: (String) -> Unit) {
@@ -546,8 +563,18 @@ DAEMON_EOF
         val r = su(
             """
             if [ -d "/sys/class/net/$apIf" ]; then
+                IW_INFO=${'$'}(iw dev "$apIf" info 2>/dev/null)
+                # CRITICAL: NEVER treat Wi-Fi Client (STA / type managed) as a Hotspot!
+                if echo "${'$'}IW_INFO" | grep -qi "type managed"; then
+                    echo "AP_STA_CONFLICT"
+                    exit 0
+                fi
                 IP=${'$'}(ip -4 addr show dev "$apIf" 2>/dev/null | awk '/inet / {print ${'$'}2}' | head -n1)
-                if [ -n "${'$'}IP" ]; then echo "AP_UP=${'$'}IP"; fi
+                if [ -n "${'$'}IP" ]; then
+                    if echo "${'$'}IW_INFO" | grep -qi "type AP" || [ "$apIf" != "wlan0" ] || pidof hostapd >/dev/null 2>&1 || dumpsys wifi 2>/dev/null | grep -qiE "curState=StartedState|WifiApState: 13|mWifiApState=13|AP_STATE_ENABLED|ActiveSoftAp"; then
+                        echo "AP_UP=${'$'}IP"
+                    fi
+                fi
             fi
             """.trimIndent(),
             5
@@ -585,16 +612,32 @@ DAEMON_EOF
         val autoFlag = if (autoActivate) "1" else "0"
         val detectScript = """
             LAN_IF=""
+            # 1) Prefer Ethernet LAN (eth0) if cable is plugged or has IP
             for i in eth0 eth1 enp0s0; do
                 if [ -d "/sys/class/net/${'$'}i" ]; then
-                    LAN_IF="${'$'}i"
-                    break
+                    ip link set "${'$'}i" up >/dev/null 2>&1
+                    C=${'$'}(cat "/sys/class/net/${'$'}i/carrier" 2>/dev/null || echo "0")
+                    CUR_IP=${'$'}(ip -4 addr show dev "${'$'}i" 2>/dev/null | awk '/inet / {print ${'$'}2}' | head -n1)
+                    if [ "${'$'}C" = "1" ] || [ -n "${'$'}CUR_IP" ]; then
+                        LAN_IF="${'$'}i"
+                        break
+                    fi
                 fi
             done
+            # 2) Fallback to USB Tethering (rndis0 / usb0 / ncm0) if LAN cable isn't plugged
             if [ -z "${'$'}LAN_IF" ]; then
-                for p in /sys/class/net/eth*; do
-                    if [ -d "${'$'}p" ]; then
-                        LAN_IF=${'$'}(basename "${'$'}p")
+                for u in rndis0 usb0 ncm0; do
+                    if [ -d "/sys/class/net/${'$'}u" ]; then
+                        LAN_IF="${'$'}u"
+                        break
+                    fi
+                done
+            fi
+            # 3) Otherwise report eth0 as primary expected interface
+            if [ -z "${'$'}LAN_IF" ]; then
+                for i in eth0 eth1; do
+                    if [ -d "/sys/class/net/${'$'}i" ]; then
+                        LAN_IF="${'$'}i"
                         break
                     fi
                 done
@@ -603,6 +646,10 @@ DAEMON_EOF
             if [ -n "${'$'}LAN_IF" ]; then
                 ip link set "${'$'}LAN_IF" up >/dev/null 2>&1
                 CARRIER=${'$'}(cat "/sys/class/net/${'$'}LAN_IF/carrier" 2>/dev/null || echo "0")
+                if [ "${'$'}CARRIER" != "1" ]; then
+                    sleep 1
+                    CARRIER=${'$'}(cat "/sys/class/net/${'$'}LAN_IF/carrier" 2>/dev/null || echo "0")
+                fi
                 IP=${'$'}(ip -4 addr show dev "${'$'}LAN_IF" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
                 if [ -z "${'$'}IP" ] && [ "${'$'}CARRIER" = "1" ] && [ "$autoFlag" = "1" ]; then
                     if command -v udhcpc >/dev/null 2>&1; then
@@ -614,7 +661,7 @@ DAEMON_EOF
                     IP=${'$'}(ip -4 addr show dev "${'$'}LAN_IF" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
                 fi
                 GW=${'$'}(ip route show table all 2>/dev/null | grep "default via" | grep "${'$'}LAN_IF" | head -n1 | awk '{for(i=1;i<=NF;i++) if(${'$'}i=="via") {print ${'$'}(i+1); exit}}')
-                if [ -z "${'$'}GW" ]; then
+                if [ -z "${'$'}GW" ] && [ -n "${'$'}IP" ]; then
                     GW=${'$'}(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(${'$'}i=="via") {print ${'$'}(i+1); exit}}')
                 fi
                 if [ -n "${'$'}GW" ]; then
@@ -628,7 +675,7 @@ DAEMON_EOF
             fi
         """.trimIndent()
 
-        val res = su(detectScript, 12)
+        val res = su(detectScript, 13)
         val map = res.output.lines()
             .filter { it.contains("=") }
             .associate {
@@ -643,7 +690,7 @@ DAEMON_EOF
 
         if (!quiet) {
             if (ip.isNotEmpty()) {
-                log("✓ منفذ الـ LAN متصل ($iface) | IP: $ip | GW: ${gw.ifBlank { "تلقائي" }}")
+                log("✓ منفذ الإنترنت متصل ($iface) | IP: $ip | GW: ${gw.ifBlank { "تلقائي" }}")
             } else if (carrier) {
                 log("⏳ كيبل الـ LAN موصل ($iface) وبانتظار سحب IP من الراوتر...")
             } else {
@@ -708,30 +755,81 @@ DAEMON_EOF
         return r.output.contains("TPROXY=OK")
     }
 
-    private fun waitForApInterface(): Pair<String, String> {
-        for (attempt in 1..10) {
+    /**
+     * Waits ONLY for a GENUINE Access Point (Hotspot) interface — NEVER fooled by Wi-Fi Client (STA) IPs!
+     * Returns Triple(apIf, apIp, needsDhcp)
+     */
+    private fun waitForRealApInterface(maxAttempts: Int = 10): Triple<String, String, Boolean> {
+        var apNoIpIface = ""
+        for (attempt in 1..maxAttempts) {
             val check = su(
                 """
-                for cand in ap0 swlan0 softap0 wlan0 wlan1; do
+                for cand in ap0 swlan0 softap0 uap0 wlan0 wlan1; do
                     if [ -d "/sys/class/net/${'$'}cand" ]; then
-                        IP=${'$'}(ip -4 addr show dev "${'$'}cand" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
-                        if [ -n "${'$'}IP" ]; then
-                            echo "${'$'}cand=${'$'}IP"
-                            break
+                        IW_INFO=${'$'}(iw dev "${'$'}cand" info 2>/dev/null)
+                        # Reject STA (Wi-Fi client) mode unconditionally!
+                        if echo "${'$'}IW_INFO" | grep -qi "type managed"; then
+                            continue
+                        fi
+                        IS_AP="0"
+                        if echo "${'$'}IW_INFO" | grep -qi "type AP"; then
+                            IS_AP="1"
+                        elif [ "${'$'}cand" != "wlan0" ] && [ "${'$'}cand" != "wlan1" ]; then
+                            IS_AP="1"
+                        elif pidof hostapd >/dev/null 2>&1 || dumpsys wifi 2>/dev/null | grep -qiE "curState=StartedState|WifiApState: 13|mWifiApState=13|AP_STATE_ENABLED|ActiveSoftAp"; then
+                            IS_AP="1"
+                        fi
+                        if [ "${'$'}IS_AP" = "1" ]; then
+                            IP=${'$'}(ip -4 addr show dev "${'$'}cand" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
+                            if [ -n "${'$'}IP" ]; then
+                                echo "AP_READY=${'$'}cand=${'$'}IP"
+                                exit 0
+                            else
+                                echo "AP_NOIP=${'$'}cand"
+                            fi
                         fi
                     fi
                 done
                 """.trimIndent(),
                 5
             ).output.trim()
-            if (check.contains("=")) {
-                val line = check.lines().first { it.contains("=") }
-                val idx = line.indexOf('=')
-                return line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+
+            val readyLine = check.lines().firstOrNull { it.startsWith("AP_READY=") }
+            if (readyLine != null) {
+                val p = readyLine.removePrefix("AP_READY=").split("=")
+                if (p.size >= 2 && p[0].isNotBlank() && p[1].isNotBlank()) {
+                    return Triple(p[0].trim(), p[1].trim(), false)
+                }
+            }
+            val noIpLine = check.lines().firstOrNull { it.startsWith("AP_NOIP=") }
+            if (noIpLine != null) {
+                apNoIpIface = noIpLine.removePrefix("AP_NOIP=").trim()
             }
             Thread.sleep(500)
         }
-        return "" to ""
+        // If SoftAP radio entered REAL AP mode (broadcasting SSID!) without DHCP/IP, caller will assign 192.168.43.1 + dnsmasq!
+        if (apNoIpIface.isNotBlank()) {
+            return Triple(apNoIpIface, "", true)
+        }
+        return Triple("", "", false)
+    }
+
+    private fun startDnsmasqOnAp(apIf: String, apIp: String = "192.168.43.1") {
+        su(
+            """
+            ip link set "$apIf" up >/dev/null 2>&1
+            ip addr flush dev "$apIf" >/dev/null 2>&1
+            ip addr add $apIp/24 dev "$apIf" >/dev/null 2>&1
+            killall dnsmasq >/dev/null 2>&1
+            DNSMASQ_BIN=${'$'}(command -v dnsmasq 2>/dev/null)
+            [ -z "${'$'}DNSMASQ_BIN" ] && [ -x /system/bin/dnsmasq ] && DNSMASQ_BIN=/system/bin/dnsmasq
+            [ -z "${'$'}DNSMASQ_BIN" ] && [ -x /vendor/bin/dnsmasq ] && DNSMASQ_BIN=/vendor/bin/dnsmasq
+            if [ -n "${'$'}DNSMASQ_BIN" ]; then
+                nohup "${'$'}DNSMASQ_BIN" --interface="$apIf" --bind-interfaces --dhcp-range=192.168.43.10,192.168.43.200,24h --dhcp-option=3,$apIp --dhcp-option=6,$apIp --pid-file=/data/local/tmp/hbox_dnsmasq.pid </dev/null >/dev/null 2>&1 &
+            fi
+            """.trimIndent(),
+            8
+        )
     }
 
     private fun detectActualBand(apIf: String, requestedBand: String): String {
@@ -741,13 +839,17 @@ DAEMON_EOF
         val freq = freqMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
         val ch = chMatch?.groupValues?.getOrNull(1)
         if (freq != null) {
-            return if (freq >= 5000) "5 GHz (القناة ${ch ?: "?"} • ${freq}MHz)" else "2.4 GHz (القناة ${ch ?: "?"} • ${freq}MHz)"
+            return if (freq >= 5000) "5 GHz (CH ${ch ?: "?"} • ${freq}MHz)" else "2.4 GHz (CH ${ch ?: "?"} • ${freq}MHz)"
         }
         return if (requestedBand == "5ghz") "5 GHz" else "2.4 GHz"
     }
 
     /**
-     * Pro Max 5 GHz + Hidden SSID Hotspot Engine with automatic safe fallback!
+     * PRO MAX v5 Real-AP Hotspot Engine:
+     * 1) Disables Wi-Fi Client FIRST & flushes old STA IP (fixes 192.168.0.163 ghost bug completely!).
+     * 2) Tries Android Native SoftAP (`cmd wifi start-softap`) with strict AP-mode verification.
+     * 3) If SoftAP enters AP mode without DHCP, automatically attaches 192.168.43.1 + dnsmasq.
+     * 4) Falls back to Direct `hostapd` + `dnsmasq` (5GHz then 2.4GHz) with multi-path binary discovery!
      */
     fun startHotspot(
         ssid: String,
@@ -760,10 +862,24 @@ DAEMON_EOF
         val safeSsid = ssid.replace("\"", "").ifBlank { "HBox-5G" }
         val safePass = password.replace("\"", "").let { if (it.length >= 8) it else "12345678" }
 
-        // Force region/country code so 5GHz channels (36-48 / 149-161) are unlocked cleanly
-        su("cmd wifi force-country-code enabled US >/dev/null 2>&1; iw reg set US >/dev/null 2>&1", 5)
-        su("cmd wifi stop-softap >/dev/null 2>&1; killall hostapd dnsmasq >/dev/null 2>&1", 6)
-        Thread.sleep(600)
+        // STEP 1: MUST disable Wi-Fi Client FIRST so wlan0 switches cleanly to AP mode & drops any old STA IP!
+        su(
+            """
+            cmd wifi stop-softap >/dev/null 2>&1
+            killall hostapd dnsmasq >/dev/null 2>&1
+            cmd wifi set-wifi-enabled disabled >/dev/null 2>&1
+            svc wifi disable >/dev/null 2>&1
+            cmd wifi force-country-code enabled US >/dev/null 2>&1
+            iw reg set US >/dev/null 2>&1
+            sleep 1
+            for _ in 1 2 3; do
+                if ! ip -4 addr show dev wlan0 2>/dev/null | grep -q "inet "; then break; fi
+                ip addr flush dev wlan0 >/dev/null 2>&1
+                sleep 1
+            done
+            """.trimIndent(),
+            10
+        )
 
         val want5g = band == "5ghz" || band == "auto"
         val hiddenArg = if (hidden) " -x" else ""
@@ -779,70 +895,84 @@ DAEMON_EOF
             commands.add("5GHz" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 5 2>&1")
         }
 
-        if (band == "24ghz" || band == "auto") {
-            if (hidden) {
-                commands.add("2.4GHz-Hidden" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2 -x 2>&1")
-            }
-            commands.add("2.4GHz" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2 2>&1")
+        // Always include 2.4GHz and no-flag fallback so Hotspot ALWAYS broadcasts!
+        if (hidden) {
+            commands.add("2.4GHz-Hidden" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2 -x 2>&1")
         }
-
-        // Universal Android fallback if flags (-b / -x) are unsupported on older Android builds
-        commands.add("Default" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" 2>&1")
+        commands.add("2.4GHz" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2 2>&1")
+        commands.add("SoftAP-Default" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" 2>&1")
 
         var apIf = ""
         var apIp = ""
         var usedLabel = ""
+        var lastSoftApErr = ""
 
         for ((label, cmd) in commands) {
             val res = su(cmd, 10)
-            val errLike = res.output.contains("Unknown", true) ||
-                res.output.contains("Invalid", true) ||
-                res.output.contains("Exception", true) ||
-                res.output.contains("Error", true) ||
-                res.output.contains("Usage:", true)
+            val out = res.output.trim()
+            val errLike = out.contains("Unknown", true) ||
+                out.contains("Invalid", true) ||
+                out.contains("Exception", true) ||
+                out.contains("Error", true) ||
+                out.contains("Usage:", true) ||
+                out.contains("not found", true) ||
+                out.contains("Failure", true)
             if (res.code == 0 && !errLike) {
-                val (foundIf, foundIp) = waitForApInterface()
+                val (foundIf, foundIp, needsDhcp) = waitForRealApInterface(maxAttempts = 8)
                 if (foundIf.isNotEmpty()) {
                     apIf = foundIf
-                    apIp = foundIp
-                    usedLabel = label
+                    if (needsDhcp || foundIp.isBlank()) {
+                        startDnsmasqOnAp(foundIf, "192.168.43.1")
+                        apIp = "192.168.43.1"
+                        usedLabel = "$label+DHCP"
+                    } else {
+                        apIp = foundIp
+                        usedLabel = label
+                    }
                     break
                 }
+            } else if (out.isNotBlank()) {
+                lastSoftApErr = out.lines().firstOrNull().orEmpty()
             }
             su("cmd wifi stop-softap >/dev/null 2>&1", 4)
-            Thread.sleep(400)
+            Thread.sleep(350)
         }
 
-        // If 5GHz was explicitly requested and system softap failed to run on 5GHz, try hostapd 5GHz directly
+        // STEP 2: Direct hostapd + dnsmasq engine (tries 5GHz first if requested, then 2.4GHz automatically!)
         if (apIf.isEmpty()) {
-            log("ℹ تشغيل نقطة الاتصال عبر hostapd المباشر...")
-            val use5gHostapd = want5g
-            val hostapdCh = if (use5gHostapd) (if (channel >= 36) channel else 36) else (if (channel in 1..11) channel else 6)
-            val hostapdConf = if (use5gHostapd) {
-                """
+            log("ℹ تشغيل البث المباشر عبر hostapd (${if (lastSoftApErr.isNotBlank()) lastSoftApErr else "نظام مباشر"})...")
+            val hostapdAttempts = mutableListOf<Pair<String, String>>()
+            if (want5g) {
+                val ch5 = if (channel >= 36) channel else 36
+                hostapdAttempts.add(
+                    "hostapd-5GHz" to """
+                    interface=wlan0
+                    driver=nl80211
+                    country_code=US
+                    ssid=$safeSsid
+                    ignore_broadcast_ssid=${if (hidden) 1 else 0}
+                    hw_mode=a
+                    channel=$ch5
+                    ieee80211n=1
+                    ieee80211ac=1
+                    wmm_enabled=1
+                    wpa=2
+                    wpa_passphrase=$safePass
+                    wpa_key_mgmt=WPA-PSK
+                    rsn_pairwise=CCMP
+                    """.trimIndent()
+                )
+            }
+            val ch2 = if (channel in 1..11) channel else 6
+            hostapdAttempts.add(
+                "hostapd-2.4GHz" to """
                 interface=wlan0
                 driver=nl80211
                 country_code=US
                 ssid=$safeSsid
                 ignore_broadcast_ssid=${if (hidden) 1 else 0}
-                hw_mode=a
-                channel=$hostapdCh
-                ieee80211n=1
-                ieee80211ac=1
-                wmm_enabled=1
-                wpa=2
-                wpa_passphrase=$safePass
-                wpa_key_mgmt=WPA-PSK
-                rsn_pairwise=CCMP
-                """.trimIndent()
-            } else {
-                """
-                interface=wlan0
-                driver=nl80211
-                ssid=$safeSsid
-                ignore_broadcast_ssid=${if (hidden) 1 else 0}
                 hw_mode=g
-                channel=$hostapdCh
+                channel=$ch2
                 ieee80211n=1
                 wmm_enabled=1
                 wpa=2
@@ -850,30 +980,49 @@ DAEMON_EOF
                 wpa_key_mgmt=WPA-PSK
                 rsn_pairwise=CCMP
                 """.trimIndent()
-            }
-
-            su(
-                """
-                svc wifi disable >/dev/null 2>&1
-                sleep 1
-                cat << 'EOF' > $HOSTAPD_CFG
-$hostapdConf
-EOF
-                ip link set wlan0 up >/dev/null 2>&1
-                ip addr flush dev wlan0 >/dev/null 2>&1
-                ip addr add 192.168.43.1/24 dev wlan0 >/dev/null 2>&1
-                nohup hostapd -B $HOSTAPD_CFG </dev/null >/dev/null 2>&1 &
-                if command -v dnsmasq >/dev/null 2>&1; then
-                    nohup dnsmasq --interface=wlan0 --bind-interfaces --dhcp-range=192.168.43.10,192.168.43.200,12h --dhcp-option=3,192.168.43.1 --dhcp-option=6,192.168.43.1 </dev/null >/dev/null 2>&1 &
-                fi
-                """.trimIndent(),
-                10
             )
-            Thread.sleep(1300)
-            if (isHotspotAlive("wlan0")) {
-                apIf = "wlan0"
-                apIp = "192.168.43.1"
-                usedLabel = if (use5gHostapd) "hostapd-5GHz" else "hostapd-2.4GHz"
+
+            for ((hLabel, hConf) in hostapdAttempts) {
+                val hRes = su(
+                    """
+                    svc wifi disable >/dev/null 2>&1
+                    killall wpa_supplicant hostapd dnsmasq >/dev/null 2>&1
+                    sleep 1
+                    HOSTAPD_BIN=${'$'}(command -v hostapd 2>/dev/null)
+                    [ -z "${'$'}HOSTAPD_BIN" ] && [ -x /vendor/bin/hostapd ] && HOSTAPD_BIN=/vendor/bin/hostapd
+                    [ -z "${'$'}HOSTAPD_BIN" ] && [ -x /system/bin/hostapd ] && HOSTAPD_BIN=/system/bin/hostapd
+                    [ -z "${'$'}HOSTAPD_BIN" ] && [ -x /vendor/bin/hw/hostapd ] && HOSTAPD_BIN=/vendor/bin/hw/hostapd
+                    if [ -z "${'$'}HOSTAPD_BIN" ]; then
+                        echo "NO_HOSTAPD_BIN"
+                        exit 1
+                    fi
+                    cat << 'EOF' > $HOSTAPD_CFG
+$hConf
+EOF
+                    ip link set wlan0 up >/dev/null 2>&1
+                    ip addr flush dev wlan0 >/dev/null 2>&1
+                    ip addr add 192.168.43.1/24 dev wlan0 >/dev/null 2>&1
+                    nohup "${'$'}HOSTAPD_BIN" -B $HOSTAPD_CFG </dev/null >/data/local/tmp/hbox_hostapd.log 2>&1 &
+                    sleep 2
+                    if pidof hostapd >/dev/null 2>&1 || ps -A 2>/dev/null | grep -q "[h]ostapd"; then
+                        echo "HOSTAPD_OK"
+                    else
+                        echo "HOSTAPD_FAIL"
+                        tail -n 3 /data/local/tmp/hbox_hostapd.log 2>/dev/null
+                    fi
+                    """.trimIndent(),
+                    12
+                )
+                if (hRes.output.contains("HOSTAPD_OK")) {
+                    startDnsmasqOnAp("wlan0", "192.168.43.1")
+                    apIf = "wlan0"
+                    apIp = "192.168.43.1"
+                    usedLabel = hLabel
+                    break
+                } else if (hRes.output.contains("NO_HOSTAPD_BIN")) {
+                    log("⚠ ملف hostapd غير موجود بالنظام")
+                    break
+                }
             }
         }
 
@@ -881,14 +1030,14 @@ EOF
             applyProMaxStabilityTweaks(apIf)
             val actualBand = detectActualBand(apIf, band)
             val hidTag = if (hidden) " • مخفية" else ""
-            log("✓ تم تشغيل بث الواي فاي ($safeSsid$hidTag) [$usedLabel] | $actualBand | $apIf ($apIp)")
+            log("✅ تم تشغيل بث الواي فاي الحقيقي ($safeSsid$hidTag) [$usedLabel] | $actualBand | $apIf ($apIp)")
             if (band == "5ghz" && actualBand.startsWith("2.4")) {
-                log("ℹ ملاحظة: شريحة الواي فاي بهذا البوكس اشتغلت على 2.4GHz تلقائياً لعدم دعم 5GHz AP بالدرايفر")
+                log("ℹ شريحة الواي فاي اشتغلت على 2.4GHz تلقائياً لأن الدرايفر لا يدعم بث 5GHz AP")
             }
             return HotspotResult(apIf, apIp, actualBand)
         }
 
-        log("⏳ لم تجهز واجهة الواي فاي بعد — سيعيد المراقب المحاولة تلقائياً")
+        log("❌ تعذّر تشغيل نقطة الاتصال (AP) — تأكد من عدم قفل الواي فاي بالنظام وجرب فحص PRO MAX")
         return HotspotResult("", "", "")
     }
 
@@ -1433,6 +1582,8 @@ EOF
             echo "TTL: ${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null) | SoftAP Timeout: ${'$'}(settings get global soft_ap_timeout_enabled 2>/dev/null)"
             echo "دعم 5GHz بالهاردوير:"
             iw list 2>/dev/null | grep -E "Band 2|5180 MHz|5745 MHz" | head -n3 || echo "  (غير متاح عبر iw)"
+            echo "حالة كارت الواي فاي:"
+            iw dev wlan0 info 2>/dev/null | grep -E "type|channel|ssid" || echo "  (غير متاح عبر iw)"
             echo "واجهات الشبكة:"
             ip -4 -o addr show 2>/dev/null | awk '{print "  - " ${'$'}2 ": " ${'$'}4}'
             """.trimIndent(),

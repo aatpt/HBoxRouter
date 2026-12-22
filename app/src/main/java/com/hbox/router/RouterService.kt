@@ -33,7 +33,7 @@ class RouterService : Service() {
         private const val CHANNEL_ID = "hbox_router_channel"
         private const val NOTIF_ID = 6701
 
-        // "stopped" | "starting" | "standby" (Wi-Fi & Web Admin UP, VPN OFF) | "running"
+        // "stopped" | "starting" | "waiting_lan" | "standby" | "running"
         @Volatile var currentState: String = "stopped"
         @Volatile var userStoppedManually: Boolean = false
         @Volatile var activeSession: ActiveSession? = null
@@ -101,7 +101,6 @@ class RouterService : Service() {
 
         when (action) {
             ACTION_STOP_VPN_ONLY -> {
-                // Stop VPN ONLY — KEEP 5GHz Wi-Fi Hotspot & Web Admin (port 8080) 100% ALIVE!
                 userStoppedManually = true
                 watchdogJob?.cancel()
                 watchdogJob = null
@@ -153,8 +152,9 @@ class RouterService : Service() {
                         appendLog("⚡ تبديل/تحديث فوري للنواة بدون قطع الواي فاي ولوحة المتصفح...")
                         val lan = RootEngine.detectAndPrepareLan(Prefs.getAutoLan(this@RouterService), quiet = false) { appendLog(it) }
                         if (lan.ip.isBlank()) {
-                            appendLog("⏳ الـ LAN غير جاهز بعد — تشغيل المراقب مع إبقاء الواي فاي شغال...")
-                            launchWatchdog(initialBootDelayMs = 0L, forceRestartHotspot = false)
+                            appendLog("⏳ الـ LAN غير جاهز بعد — الواي فاي واللوحة شغالين بانتظار الكيبل...")
+                            setState("waiting_lan")
+                            launchWatchdog(fromBoot = false, forceRestartHotspot = false)
                             return@launch
                         }
                         val reloaded = RootEngine.activateVpnStack(
@@ -169,68 +169,87 @@ class RouterService : Service() {
                             setState("running")
                             updateNotif("يعمل 24/7 • ${Prefs.getSsid(this@RouterService)} (${reloaded.actualBand})")
                             if (watchdogJob?.isActive != true) {
-                                launchWatchdog(initialBootDelayMs = 0L, forceRestartHotspot = false)
+                                launchWatchdog(fromBoot = false, forceRestartHotspot = false)
                             }
                         }
                     }
                 } else {
                     userStoppedManually = false
-                    startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v4..."))
+                    startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v5..."))
                     acquireLocks()
-                    launchWatchdog(initialBootDelayMs = 0L, forceRestartHotspot = true)
+                    launchWatchdog(fromBoot = false, forceRestartHotspot = true)
                 }
             }
 
             ACTION_RESTART -> {
                 userStoppedManually = false
-                startForeground(NOTIF_ID, buildNotification("جاري إعادة تشغيل الراوتر والبث 5GHz..."))
+                startForeground(NOTIF_ID, buildNotification("جاري إعادة تشغيل الراوتر والبث..."))
                 acquireLocks()
-                launchWatchdog(initialBootDelayMs = 0L, forceRestartHotspot = true)
+                launchWatchdog(fromBoot = false, forceRestartHotspot = true)
             }
 
             ACTION_BOOT_START -> {
                 userStoppedManually = false
-                startForeground(NOTIF_ID, buildNotification("إقلاع ذاتي PRO MAX v4 بدون شاشة..."))
+                startForeground(NOTIF_ID, buildNotification("إقلاع ذاتي PRO MAX v5..."))
                 acquireLocks()
-                launchWatchdog(initialBootDelayMs = 4_000L, forceRestartHotspot = false)
+                launchWatchdog(fromBoot = true, forceRestartHotspot = false)
             }
 
             else -> {
                 userStoppedManually = false
-                startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v4..."))
+                startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v5..."))
                 acquireLocks()
-                launchWatchdog(initialBootDelayMs = 0L, forceRestartHotspot = false)
+                launchWatchdog(fromBoot = false, forceRestartHotspot = false)
             }
         }
         return START_STICKY
     }
 
     /**
-     * PRO MAX v4 Hotspot-First Zero-Drop Watchdog:
-     * 1) Immediately starts 5GHz Hotspot + Web Admin firewall EVEN BEFORE SIM Router/LAN finishes booting!
-     *    -> You can ALWAYS reach http://hbox.local or http://192.168.43.1:8080 right after power-on!
-     * 2) As soon as LAN (eth0) gets an IP, attaches Xray + UDP Game Tunnel WITHOUT dropping Wi-Fi!
-     * 3) Surgical healing: if Xray or tun2socks stops, restarts ONLY the VPN stack while keeping Wi-Fi 100% UP!
+     * PRO MAX v5 Zero-Drop Boot-Resilient Watchdog:
+     * 1) NEVER gives up if `su` or `WifiService` isn't ready during early boot — keeps retrying cleanly!
+     * 2) Starts genuine AP-mode Wi-Fi Hotspot FIRST (disabling Wi-Fi client so STA IP never hijacks it!).
+     * 3) Exposes Web Admin (http://hbox.local & :8080) immediately even before LAN cable is ready.
+     * 4) Attaches Xray + Game UDP Tunnel as soon as LAN/USB gets an IP without dropping Wi-Fi.
      */
-    private fun launchWatchdog(initialBootDelayMs: Long, forceRestartHotspot: Boolean) {
-        if (!forceRestartHotspot && watchdogJob?.isActive == true && currentState == "running") return
+    private fun launchWatchdog(fromBoot: Boolean, forceRestartHotspot: Boolean) {
+        if (!forceRestartHotspot && watchdogJob?.isActive == true && (currentState == "running" || currentState == "waiting_lan")) return
         watchdogJob?.cancel()
 
         watchdogJob = scope.launch {
             setState("starting")
-            if (initialBootDelayMs > 0) {
-                appendLog("🚀 إقلاع ذاتي PRO MAX v4 — تهيئة النظام بدون شاشة...")
-                delay(initialBootDelayMs)
+
+            if (fromBoot) {
+                appendLog("🚀 إقلاع ذاتي PRO MAX v5 — انتظار استقرار النظام والروت...")
+                // Wait cleanly for Android boot_completed + WifiService before starting SoftAP
+                for (w in 1..25) {
+                    val ready = RootEngine.su(
+                        "B=${'$'}(getprop sys.boot_completed 2>/dev/null); W=${'$'}(service check wifi 2>/dev/null); echo \"B=${'$'}B W=${'$'}W\"",
+                        4
+                    ).output
+                    if (ready.contains("B=1") && ready.contains("found")) break
+                    delay(2_000L)
+                }
+                delay(3_000L)
             }
 
-            if (!RootEngine.hasRoot()) {
-                appendLog("❌ صلاحية الروت (SU) غير متوفرة!")
-                setState("stopped")
-                return@launch
+            // NEVER give up if root isn't ready yet during early boot — retry inside loop!
+            var rootReady = false
+            var rootTries = 0
+            while (isActive && !rootReady) {
+                if (RootEngine.hasRoot()) {
+                    rootReady = true
+                } else {
+                    rootTries++
+                    if (rootTries == 1 || rootTries % 3 == 0) {
+                        appendLog("⏳ بانتظار صلاحية الروت (SU) — محاولة $rootTries...")
+                    }
+                    delay(4_000L)
+                }
             }
+            if (!isActive) return@launch
 
-            // Ensure 7-layer Auto-Boot & TTL 67 are applied right away
-            RootEngine.installAutoStartPersistence(this@RouterService, Prefs.getAutoBoot(this@RouterService)) { appendLog(it) }
+            RootEngine.installAutoStartPersistence(this@RouterService, Prefs.getAutoBoot(this@RouterService), quiet = true) { appendLog(it) }
             RootEngine.applyTtl(Prefs.getTtl(this@RouterService)) { appendLog(it) }
 
             var session: ActiveSession? = activeSession
@@ -245,7 +264,7 @@ class RouterService : Service() {
             var ticks = 0
 
             while (isActive) {
-                // Step A: Guarantee 5GHz Wi-Fi Hotspot + Web Admin Panel are UP FIRST!
+                // Step A: Guarantee REAL Hotspot (AP Mode) + Web Admin Panel are UP FIRST!
                 if (hsIf.isBlank() || !RootEngine.isHotspotAlive(hsIf)) {
                     setState("starting")
                     val hs = RootEngine.startHotspot(
@@ -265,23 +284,24 @@ class RouterService : Service() {
                         standbyBand = hsBand
                         RootEngine.ensureAdminAccessFirewall(hsIf, hsIp, standbyLanIf)
                         RootEngine.applyBlockedDevicesRules(this@RouterService, hsIf)
-                        appendLog("🌐 لوحة المتصفح جاهزة فوراً: http://hbox.local أو http://$hsIp:${RootEngine.WEB_PORT}")
+                        appendLog("🌐 لوحة المتصفح جاهزة: http://hbox.local أو http://$hsIp:${RootEngine.WEB_PORT}")
                     } else {
-                        delay(8_000L)
+                        delay(7_000L)
                         continue
                     }
                 }
 
-                // Step B: If VPN session is not active yet, check LAN and activate VPN WITHOUT dropping Hotspot!
+                // Step B: Check LAN/USB and attach VPN WITHOUT dropping Hotspot!
                 if (session == null) {
                     val lan = RootEngine.detectAndPrepareLan(
                         autoActivate = Prefs.getAutoLan(this@RouterService),
-                        quiet = (waitLanAttempts > 0 && waitLanAttempts % 4 != 0)
+                        quiet = (waitLanAttempts > 0 && waitLanAttempts % 5 != 0)
                     ) { appendLog(it) }
 
                     if (lan.ip.isBlank()) {
                         waitLanAttempts++
-                        updateNotif("البث 5GHz شغّال • بانتظار الـ LAN ($waitLanAttempts)...")
+                        setState("waiting_lan")
+                        updateNotif("البث شغّال ($hsBand) • بانتظار كيبل LAN...")
                         delay(6_000L)
                         continue
                     }
@@ -302,6 +322,7 @@ class RouterService : Service() {
                         updateNotif("يعمل 24/7 • ${Prefs.getSsid(this@RouterService)} (${activated.actualBand}) • http://hbox.local")
                     } else {
                         RootEngine.ensureAdminAccessFirewall(hsIf, hsIp, lan.iface)
+                        setState("waiting_lan")
                         delay(8_000L)
                         continue
                     }
@@ -322,9 +343,10 @@ class RouterService : Service() {
                 if (lanNow.ip.isBlank()) {
                     lanFailStrikes++
                     if (lanFailStrikes >= 3) {
-                        appendLog("⚠ انقطع كيبل الـ LAN — إبقاء الواي فاي واللوحة شغالين بانتظار عودة راوتر الشريحة...")
+                        appendLog("⚠ انقطع كيبل الـ LAN — البث واللوحة شغالين بانتظار عودة الراوتر...")
                         session = null
                         activeSession = null
+                        setState("waiting_lan")
                         RootEngine.ensureAdminAccessFirewall(hsIf, hsIp, standbyLanIf)
                         continue
                     }
@@ -343,7 +365,7 @@ class RouterService : Service() {
                     }
                 }
 
-                // 2. Check Hotspot (2-strike tolerance)
+                // 2. Check Real AP Hotspot (2-strike tolerance)
                 if (!RootEngine.isHotspotAlive(cur.apIf)) {
                     apFailStrikes++
                     if (apFailStrikes >= 2) {
@@ -419,7 +441,7 @@ class RouterService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "HBoxRouter PRO MAX v4", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL_ID, "HBoxRouter PRO MAX v5", NotificationManager.IMPORTANCE_LOW)
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(ch)
         }
@@ -435,7 +457,7 @@ class RouterService : Service() {
         val pi = PendingIntent.getActivity(this, 0, openIntent, flags)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("H-Box Router PRO MAX v4")
+            .setContentTitle("H-Box Router PRO MAX v5")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_stat_router)
             .setOngoing(true)
