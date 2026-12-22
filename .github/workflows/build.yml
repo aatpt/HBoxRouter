@@ -1,4 +1,4 @@
-name: Build HBoxRouter PRO MAX v3 APK
+name: Build HBoxRouter PRO MAX v4 APK
 
 on:
   push:
@@ -121,10 +121,10 @@ jobs:
       - name: Prepare APK
         run: |
           ls -lh app/build/outputs/apk/debug/app-debug.apk
-          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-PRO-MAX-v3.apk
+          cp app/build/outputs/apk/debug/app-debug.apk HBoxRouter-PRO-MAX-v4.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HBoxRouter-PRO-MAX-v3-APK
-          path: HBoxRouter-PRO-MAX-v3.apk
+          name: HBoxRouter-PRO-MAX-v4-APK
+          path: HBoxRouter-PRO-MAX-v4.apk

@@ -25,7 +25,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 val ss = ServerSocket(port, 32, InetAddress.getByName("0.0.0.0"))
                 ss.reuseAddress = true
                 serverSocket = ss
-                RouterService.appendLog("🌐 لوحة التحكم عبر المتصفح تعمل الآن على المنفذ $port")
+                RouterService.appendLog("🌐 لوحة التحكم بالمتصفح (PRO MAX v4) شغالة على المنفذ $port")
                 while (running) {
                     val client = try {
                         ss.accept()
@@ -58,7 +58,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
 
     private fun handleClient(socket: Socket) {
         try {
-            socket.soTimeout = 8000
+            socket.soTimeout = 10000
             val inp = BufferedInputStream(socket.getInputStream())
             val out = socket.getOutputStream()
 
@@ -83,7 +83,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 return
             }
 
-            val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 262_144) ?: 0
+            val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 524_288) ?: 0
             val bodyBytes = ByteArray(contentLength)
             var readTotal = 0
             while (readTotal < contentLength) {
@@ -93,13 +93,11 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
             }
             val bodyStr = String(bodyBytes, 0, readTotal, Charsets.UTF_8)
 
-            // Serve Mobile Browser UI
             if (method == "GET" && (rawPath == "/" || rawPath == "/index.html")) {
                 sendResponse(out, "200 OK", "text/html; charset=utf-8", loadDashboardHtml())
                 return
             }
 
-            // Optional PIN check for /api/* routes
             val configuredPin = Prefs.getWebPin(ctx)
             if (rawPath.startsWith("/api/") && configuredPin.isNotEmpty()) {
                 val providedPin = headers["x-hbox-pin"].orEmpty()
@@ -122,12 +120,22 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
         return when {
             method == "GET" && path == "/api/state" -> {
                 val telemetry = RootEngine.getSystemTelemetry(ctx)
+                val autoBootInfo = RootEngine.getAutoBootStatus(ctx)
                 JSONObject()
                     .put("ok", true)
+                    .put("version", "4.0-PRO-MAX")
                     .put("serviceState", RouterService.currentState)
                     .put("settings", Prefs.exportAllToJson(ctx))
                     .put("telemetry", telemetry)
+                    .put("autoBootStatus", autoBootInfo)
                     .put("logs", RouterService.getLogsSnapshot())
+            }
+
+            method == "GET" && path == "/api/boot_trace" -> {
+                JSONObject()
+                    .put("ok", true)
+                    .put("autoBootStatus", RootEngine.getAutoBootStatus(ctx))
+                    .put("trace", RootEngine.getBootTraceLog())
             }
 
             method == "POST" && path == "/api/settings" -> {
@@ -148,6 +156,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 if (o.has("vpnMode")) Prefs.setVpnMode(ctx, o.optString("vpnMode", "vless"))
                 if (o.has("vlessUri")) Prefs.setVlessUri(ctx, o.optString("vlessUri"))
                 if (o.has("webPin")) Prefs.setWebPin(ctx, o.optString("webPin"))
+                Prefs.syncToDirectBoot(ctx)
                 RouterService.appendLog("🌐 تم حفظ الإعدادات من متصفح الموبايل")
                 JSONObject().put("ok", true).put("message", "تم حفظ الإعدادات بنجاح")
             }
@@ -160,7 +169,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 try {
                     val item = Prefs.addOrUpdateServer(ctx, raw, name)
                     RouterService.appendLog("🌐 تم إضافة سيرفر من المتصفح: ${item.optString("name")}")
-                    if (hotApply && RouterService.currentState == "running") {
+                    if (hotApply && (RouterService.currentState == "running" || RouterService.currentState == "standby")) {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
                     }
                     JSONObject().put("ok", true).put("server", item).put("message", "تمت الإضافة والتفعيل بدون قطع الواي فاي ⚡")
@@ -176,9 +185,9 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                     JSONObject().put("ok", false).put("error", "الرابط فارغ")
                 } else {
                     Prefs.setVlessUri(ctx, uri)
-                    if (RouterService.currentState == "running") {
+                    if (RouterService.currentState == "running" || RouterService.currentState == "standby") {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
-                        JSONObject().put("ok", true).put("message", "⚡ تم تبديل السيرفر فوراً بدون قطع الواي فاي!")
+                        JSONObject().put("ok", true).put("message", "⚡ تم تبديل وتفعيل السيرفر فوراً بدون قطع الواي فاي!")
                     } else {
                         JSONObject().put("ok", true).put("message", "تم تحديد السيرفر")
                     }
@@ -191,30 +200,55 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 JSONObject().put("ok", true).put("message", "تم حذف السيرفر")
             }
 
+            method == "POST" && path == "/api/devices/block" -> {
+                val o = JSONObject(body)
+                val mac = o.optString("mac").trim().lowercase()
+                val block = o.optBoolean("block", true)
+                if (mac.length < 11) {
+                    JSONObject().put("ok", false).put("error", "عنوان MAC غير صالح")
+                } else {
+                    Prefs.setMacBlocked(ctx, mac, block)
+                    val apIf = RouterService.activeSession?.apIf?.ifBlank { RouterService.standbyApIf } ?: RouterService.standbyApIf.ifBlank { "wlan0" }
+                    RootEngine.applyBlockedDevicesRules(ctx, apIf)
+                    val msg = if (block) "🚫 تم حظر الإنترنت عن الجهاز ($mac)" else "✅ تم فك الحظر عن الجهاز ($mac)"
+                    RouterService.appendLog(msg)
+                    JSONObject().put("ok", true).put("message", msg)
+                }
+            }
+
             method == "POST" && path == "/api/action" -> {
                 val o = JSONObject(body)
                 when (o.optString("cmd")) {
                     "start" -> {
-                        RouterService.startServiceCompat(ctx, RouterService.ACTION_START)
-                        JSONObject().put("ok", true).put("message", "جاري تشغيل الراوتر...")
+                        val action = if (RouterService.currentState == "standby") {
+                            RouterService.ACTION_HOT_RELOAD
+                        } else {
+                            RouterService.ACTION_START
+                        }
+                        RouterService.startServiceCompat(ctx, action)
+                        JSONObject().put("ok", true).put("message", "▶ جاري تشغيل الراوتر والنواة...")
                     }
-                    "stop" -> {
+                    "stop_vpn" -> {
+                        RouterService.startServiceCompat(ctx, RouterService.ACTION_STOP_VPN_ONLY)
+                        JSONObject().put("ok", true).put("message", "⏸ تم إيقاف الـ VPN فقط — الواي فاي واللوحة ما زالتا شغالتين!")
+                    }
+                    "stop", "stop_all" -> {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_STOP)
-                        JSONObject().put("ok", true).put("message", "جاري إيقاف الراوتر...")
+                        JSONObject().put("ok", true).put("message", "🛑 جاري الإيقاف الشامل للراوتر والواي فاي...")
                     }
                     "restart" -> {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_RESTART)
-                        JSONObject().put("ok", true).put("message", "جاري إعادة تشغيل الراوتر بالكامل...")
+                        JSONObject().put("ok", true).put("message", "🔄 جاري إعادة تشغيل البث والراوتر بالكامل...")
                     }
                     "hot_reload" -> {
                         RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
-                        JSONObject().put("ok", true).put("message", "⚡ جاري إعادة تشغيل النواة فقط بدون قطع الواي فاي...")
+                        JSONObject().put("ok", true).put("message", "⚡ جاري تحديث النواة بدون قطع الواي فاي...")
                     }
                     "apply_ttl" -> {
                         val ttl = o.optInt("ttl", Prefs.getTtl(ctx))
                         Prefs.setTtl(ctx, ttl)
                         RootEngine.applyTtl(ttl) { RouterService.appendLog(it) }
-                        JSONObject().put("ok", true).put("message", "تم تثبيت TTL على $ttl")
+                        JSONObject().put("ok", true).put("message", "🛡 تم تثبيت TTL على $ttl فوراً")
                     }
                     "test_net" -> {
                         val res = RootEngine.testInternet(ctx) { RouterService.appendLog(it) }
@@ -223,6 +257,26 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                     "check_lan" -> {
                         val lan = RootEngine.detectAndPrepareLan(true, quiet = false) { RouterService.appendLog(it) }
                         JSONObject().put("ok", true).put("ip", lan.ip).put("gw", lan.gateway)
+                            .put("message", if (lan.ip.isNotBlank()) "✓ LAN متصل: ${lan.ip}" else "⚠ منفذ LAN غير متصل")
+                    }
+                    "pull_download" -> {
+                        val res = RootEngine.pullHboxFromDownload(ctx) { RouterService.appendLog(it) }
+                        if (res.optBoolean("ok") && (RouterService.currentState == "running" || RouterService.currentState == "standby")) {
+                            RouterService.startServiceCompat(ctx, RouterService.ACTION_HOT_RELOAD)
+                        }
+                        res.put("message", if (res.optBoolean("ok")) "📥 تم سحب وتفعيل ${res.optString("file")} بدون قطع الواي فاي!" else res.optString("error"))
+                    }
+                    "install_autoboot" -> {
+                        Prefs.setAutoBoot(ctx, true)
+                        RootEngine.installAutoStartPersistence(ctx, true) { RouterService.appendLog(it) }
+                        val st = RootEngine.getAutoBootStatus(ctx)
+                        JSONObject().put("ok", true).put("autoBootStatus", st)
+                            .put("message", "🚀 تم تفعيل طبقات الإقلاع الذاتي: ${st.optString("layersText")}")
+                    }
+                    "restore_launcher" -> {
+                        Prefs.setAutoBoot(ctx, false)
+                        RootEngine.restoreOriginalLauncher(ctx) { RouterService.appendLog(it) }
+                        JSONObject().put("ok", true).put("message", "🏠 تمت استعادة واجهة التيفي بوكس الأصلية")
                     }
                     "clear_ram" -> {
                         RootEngine.clearSystemRam { RouterService.appendLog(it) }
@@ -230,12 +284,12 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                     }
                     "clear_logs" -> {
                         RouterService.clearLogs()
-                        JSONObject().put("ok", true)
+                        JSONObject().put("ok", true).put("message", "تم مسح السجل")
                     }
                     "diagnostics" -> {
                         val rep = RootEngine.runDiagnostics(ctx)
                         RouterService.appendLog(rep)
-                        JSONObject().put("ok", true).put("report", rep)
+                        JSONObject().put("ok", true).put("report", rep).put("message", "✓ اكتمل فحص PRO MAX — راجع السجل")
                     }
                     "export_hbox" -> {
                         val uri = o.optString("uri").ifBlank { Prefs.getVlessUri(ctx) }
@@ -244,7 +298,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                     }
                     "reboot_box" -> {
                         RootEngine.rebootTvBox { RouterService.appendLog(it) }
-                        JSONObject().put("ok", true).put("message", "جاري إعادة تشغيل التيفي بوكس...")
+                        JSONObject().put("ok", true).put("message", "⚠ جاري إعادة تشغيل التيفي بوكس...")
                     }
                     else -> JSONObject().put("ok", false).put("error", "أمر غير معروف")
                 }

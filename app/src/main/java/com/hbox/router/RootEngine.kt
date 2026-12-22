@@ -55,6 +55,8 @@ object RootEngine {
     private const val TUN_TMP_BIN = "/data/local/tmp/hbox_tun2socks"
     private const val HOSTAPD_CFG = "/data/local/tmp/hbox_hostapd.conf"
     private const val MAGISK_BOOT_SCRIPT = "/data/adb/service.d/99_hbox_router_boot.sh"
+    private const val AUTOBOOT_FLAG_FILE = "/data/local/tmp/hbox_autoboot.flag"
+    private const val BOOT_DAEMON_SCRIPT = "/data/local/tmp/hbox_boot_daemon.sh"
     private const val BOOT_TRACE_LOG = "/data/local/tmp/hbox_boot_trace.log"
     private const val ORIG_HOME_FILE = "/data/local/tmp/hbox_orig_home.txt"
     private const val BOOT_JOB_ID = 6709
@@ -171,6 +173,60 @@ object RootEngine {
         return r.output
     }
 
+    fun getBootTraceLog(): String {
+        return su("tail -n 35 $BOOT_TRACE_LOG 2>/dev/null", 4).output.trim()
+    }
+
+    fun getAutoBootStatus(ctx: Context): JSONObject {
+        val pkg = ctx.packageName
+        val chk = su(
+            """
+            FLAG=${'$'}(cat $AUTOBOOT_FLAG_FILE 2>/dev/null || echo "0")
+            DAEMON=${'$'}([ -x "$BOOT_DAEMON_SCRIPT" ] && echo "1" || echo "0")
+            MAGISK=${'$'}([ -f "$MAGISK_BOOT_SCRIPT" ] && echo "1" || echo "0")
+            SUD=${'$'}( ([ -f "/su/su.d/99_hbox_router_boot.sh" ] || [ -f "/system/su.d/99_hbox_router_boot.sh" ]) && echo "1" || echo "0")
+            INITD=${'$'}([ -f "/system/etc/init.d/99_hbox_router_boot" ] && echo "1" || echo "0")
+            RECOV=${'$'}( (grep -q "HBOX_AUTOBOOT_START" /vendor/bin/install-recovery.sh 2>/dev/null || grep -q "HBOX_AUTOBOOT_START" /system/bin/install-recovery.sh 2>/dev/null) && echo "1" || echo "0")
+            HOME_ACT=${'$'}(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n1)
+            ACC=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
+            echo "FLAG=${'$'}FLAG"
+            echo "DAEMON=${'$'}DAEMON"
+            echo "MAGISK=${'$'}MAGISK"
+            echo "SUD=${'$'}SUD"
+            echo "INITD=${'$'}INITD"
+            echo "RECOV=${'$'}RECOV"
+            echo "HOME_ACT=${'$'}HOME_ACT"
+            echo "ACC=${'$'}ACC"
+            """.trimIndent(),
+            6
+        ).output
+        val m = chk.lines().filter { it.contains("=") }.associate {
+            val i = it.indexOf('=')
+            it.substring(0, i).trim() to it.substring(i + 1).trim()
+        }
+        val activeLayers = mutableListOf<String>()
+        if (Prefs.getAutoBoot(ctx)) activeLayers.add("DirectBootReceiver + PeriodicJob")
+        if (m["MAGISK"] == "1") activeLayers.add("Magisk service.d")
+        if (m["SUD"] == "1") activeLayers.add("su.d")
+        if (m["INITD"] == "1") activeLayers.add("init.d")
+        if (m["RECOV"] == "1") activeLayers.add("install-recovery.sh")
+        if (m["HOME_ACT"].orEmpty().contains(pkg)) activeLayers.add("HOME Launcher")
+        if (m["ACC"].orEmpty().contains(pkg)) activeLayers.add("Accessibility")
+
+        return JSONObject()
+            .put("enabled", Prefs.getAutoBoot(ctx))
+            .put("flagActive", m["FLAG"] == "1")
+            .put("daemonReady", m["DAEMON"] == "1")
+            .put("magiskHook", m["MAGISK"] == "1")
+            .put("sudHook", m["SUD"] == "1")
+            .put("initdHook", m["INITD"] == "1")
+            .put("recoveryHook", m["RECOV"] == "1")
+            .put("homeLauncher", m["HOME_ACT"].orEmpty().contains(pkg))
+            .put("accessibility", m["ACC"].orEmpty().contains(pkg))
+            .put("activeHome", m["HOME_ACT"].orEmpty())
+            .put("layersText", if (activeLayers.isEmpty()) "غير مفعّل" else activeLayers.joinToString(" • "))
+    }
+
     fun getSystemTelemetry(ctx: Context): JSONObject {
         val cur = RouterService.activeSession
         val raw = su(
@@ -205,17 +261,26 @@ object RootEngine {
         val tempRaw = map["TEMP"]?.toIntOrNull() ?: 0
         val tempC = if (tempRaw > 1000) tempRaw / 1000 else tempRaw
 
-        // Connected devices on AP interface (ARP/Neighbors table)
-        val apIf = cur?.apIf ?: "wlan0"
+        val apIf = cur?.apIf?.ifBlank { RouterService.standbyApIf } ?: RouterService.standbyApIf.ifBlank { "wlan0" }
+        val apIp = cur?.apIp?.ifBlank { RouterService.standbyApIp } ?: RouterService.standbyApIp.ifBlank { "192.168.43.1" }
+        val band = cur?.actualBand?.ifBlank { RouterService.standbyBand } ?: RouterService.standbyBand
+        val blockedSet = Prefs.getBlockedMacs(ctx)
+
         val devRaw = su("ip neigh show dev $apIf 2>/dev/null | grep -E 'REACHABLE|STALE|DELAY|PROBE'", 4).output
         val devices = JSONArray()
         devRaw.lines().forEach { line ->
             val parts = line.trim().split(Regex("\\s+"))
             if (parts.size >= 4 && parts[0].contains(".")) {
                 val macIdx = parts.indexOf("lladdr")
-                val mac = if (macIdx > 0 && macIdx + 1 < parts.size) parts[macIdx + 1] else "--"
+                val mac = if (macIdx > 0 && macIdx + 1 < parts.size) parts[macIdx + 1].lowercase() else "--"
                 val st = parts.lastOrNull().orEmpty()
-                devices.put(JSONObject().put("ip", parts[0]).put("mac", mac).put("state", st))
+                devices.put(
+                    JSONObject()
+                        .put("ip", parts[0])
+                        .put("mac", mac)
+                        .put("state", st)
+                        .put("blocked", blockedSet.contains(mac))
+                )
             }
         }
 
@@ -227,20 +292,36 @@ object RootEngine {
             .put("tempC", tempC)
             .put("ttl", map["TTL_NOW"]?.toIntOrNull() ?: Prefs.getTtl(ctx))
             .put("lanIp", cur?.lanIp?.ifBlank { map["LAN_IP"].orEmpty() } ?: map["LAN_IP"].orEmpty())
-            .put("apIp", cur?.apIp ?: "192.168.43.1")
-            .put("apIf", cur?.apIf ?: "")
-            .put("actualBand", cur?.actualBand ?: "")
+            .put("apIp", apIp)
+            .put("apIf", apIf)
+            .put("actualBand", band)
             .put("udpMethod", cur?.udpMethod ?: "none")
             .put("xrayAlive", isXrayAlive())
             .put("tunAlive", isTun2SocksAlive())
+            .put("hotspotAlive", isHotspotAlive(apIf))
             .put("devices", devices)
     }
 
+    /**
+     * 7-Layer Ironclad Auto-Boot Persistence (works on ALL rooted TV Boxes — with OR without Magisk, WITH OR WITHOUT HDMI screen!):
+     * 1) DirectBoot DeviceProtectedStorage mirror + /data/local/tmp/hbox_autoboot.flag
+     * 2) DirectBoot BootReceiver (LOCKED_BOOT_COMPLETED + BOOT_COMPLETED + USER_UNLOCKED + QUICKBOOT)
+     * 3) Periodic Persisted JobScheduler (survives every reboot — fixes v3 one-shot expiration bug!)
+     * 4) DirectBoot AutoStartAccessibilityService
+     * 5) Default HOME Launcher role (optional fallback)
+     * 6) Root Boot Daemon (/data/local/tmp/hbox_boot_daemon.sh) calling `am start-foreground-service` directly headless!
+     * 7) Multi-path Root Boot Hooks: Magisk (/data/adb/service.d), SuperSU (/su/su.d, /system/su.d), init.d (/system/etc/init.d),
+     *    and Factory-Rooted TV Box install-recovery.sh (/vendor/bin or /system/bin)!
+     */
     fun installAutoStartPersistence(ctx: Context, enable: Boolean, log: (String) -> Unit) {
         val pkg = ctx.packageName
         val homeComp = "$pkg/$pkg.MainActivity"
+        val svcComp = "$pkg/$pkg.RouterService"
         val accService = "$pkg/$pkg.AutoStartAccessibilityService"
 
+        Prefs.syncToDirectBoot(ctx)
+
+        // Layer 3: Periodic Persisted JobScheduler (NEVER expires before reboot!)
         try {
             val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
             if (js != null) {
@@ -248,21 +329,119 @@ object RootEngine {
                 if (enable) {
                     val info = JobInfo.Builder(BOOT_JOB_ID, ComponentName(ctx, BootJobService::class.java))
                         .setPersisted(true)
-                        .setMinimumLatency(10_000L)
-                        .setOverrideDeadline(30_000L)
+                        .setPeriodic(15L * 60L * 1000L)
                         .build()
                     js.schedule(info)
                 }
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
 
         if (!enable) {
+            su("echo 0 > $AUTOBOOT_FLAG_FILE 2>/dev/null", 4)
             restoreOriginalLauncher(ctx, log)
             return
         }
 
+        val bootDaemonBody = """
+#!/system/bin/sh
+FLAG=${'$'}(cat $AUTOBOOT_FLAG_FILE 2>/dev/null)
+[ "${'$'}FLAG" = "1" ] || exit 0
+
+echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Root boot daemon started" >> $BOOT_TRACE_LOG
+
+# Wait for Android boot_completed (max 90s)
+W=0
+while [ "${'$'}(getprop sys.boot_completed)" != "1" ] && [ "${'$'}W" -lt 45 ]; do
+    sleep 2
+    W=${'$'}((W + 1))
+done
+sleep 6
+
+# Unblock background execution for H-Box Router
+dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1
+cmd appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1
+cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
+cmd appops set $pkg START_FOREGROUND allow >/dev/null 2>&1
+cmd appops set $pkg AUTO_START allow >/dev/null 2>&1
+am set-inactive $pkg false >/dev/null 2>&1
+pm set-app-standby-bucket $pkg active >/dev/null 2>&1
+
+# Retry loop up to 8 times until WebAdmin port 8080 (0x1F90) is listening!
+TRY=1
+while [ "${'$'}TRY" -le 8 ]; do
+    if grep -q ':1F90 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+        echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Confirmed port 8080 UP (try ${'$'}TRY)" >> $BOOT_TRACE_LOG
+        exit 0
+    fi
+    echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Launching RouterService headless (try ${'$'}TRY)" >> $BOOT_TRACE_LOG
+    am start-foreground-service -n $svcComp -a ${RouterService.ACTION_BOOT_START} >/dev/null 2>&1 || \
+        am startservice -n $svcComp -a ${RouterService.ACTION_BOOT_START} >/dev/null 2>&1
+    if [ "${'$'}TRY" -ge 3 ]; then
+        am start -n $homeComp >/dev/null 2>&1
+    fi
+    sleep 10
+    TRY=${'$'}((TRY + 1))
+done
+        """.trimIndent()
+
+        val hookLine = "sh $BOOT_DAEMON_SCRIPT </dev/null >/dev/null 2>&1 &"
+
         val script = """
+            echo 1 > $AUTOBOOT_FLAG_FILE
+            chmod 644 $AUTOBOOT_FLAG_FILE
+
+            cat << 'DAEMON_EOF' > $BOOT_DAEMON_SCRIPT
+$bootDaemonBody
+DAEMON_EOF
+            chmod 755 $BOOT_DAEMON_SCRIPT
+
+            HOOKS=""
+
+            # Hook A: Magisk / KernelSU / APatch service.d
+            if [ -d /data/adb/service.d ]; then
+                printf '#!/system/bin/sh\n%s\n' "$hookLine" > $MAGISK_BOOT_SCRIPT
+                chmod 755 $MAGISK_BOOT_SCRIPT
+                HOOKS="${'$'}HOOKS Magisk(service.d)"
+            fi
+
+            # Hook B: SuperSU su.d
+            for SUD in /su/su.d /system/su.d; do
+                if [ -d "${'$'}SUD" ]; then
+                    printf '#!/system/bin/sh\n%s\n' "$hookLine" > "${'$'}SUD/99_hbox_router_boot.sh" 2>/dev/null && \
+                    chmod 755 "${'$'}SUD/99_hbox_router_boot.sh" 2>/dev/null && HOOKS="${'$'}HOOKS su.d"
+                fi
+            done
+
+            # Hook C: init.d
+            if [ -d /system/etc/init.d ]; then
+                (printf '#!/system/bin/sh\n%s\n' "$hookLine" > /system/etc/init.d/99_hbox_router_boot 2>/dev/null || \
+                 (mount -o rw,remount /system 2>/dev/null; printf '#!/system/bin/sh\n%s\n' "$hookLine" > /system/etc/init.d/99_hbox_router_boot 2>/dev/null; mount -o ro,remount /system 2>/dev/null))
+                if [ -f /system/etc/init.d/99_hbox_router_boot ]; then
+                    chmod 755 /system/etc/init.d/99_hbox_router_boot 2>/dev/null
+                    HOOKS="${'$'}HOOKS init.d"
+                fi
+            fi
+
+            # Hook D: Factory-Rooted TV Box install-recovery.sh (/vendor/bin or /system/bin)
+            for IR in /vendor/bin/install-recovery.sh /system/bin/install-recovery.sh; do
+                if [ -f "${'$'}IR" ]; then
+                    if ! grep -q "HBOX_AUTOBOOT_START" "${'$'}IR" 2>/dev/null; then
+                        PART="/system"
+                        case "${'$'}IR" in /vendor/*) PART="/vendor" ;; esac
+                        mount -o rw,remount "${'$'}PART" 2>/dev/null || mount -o rw,remount / 2>/dev/null
+                        (
+                            printf '\n# HBOX_AUTOBOOT_START\n[ -x "%s" ] && %s\n# HBOX_AUTOBOOT_END\n' "$BOOT_DAEMON_SCRIPT" "$hookLine" >> "${'$'}IR"
+                        ) 2>/dev/null
+                        mount -o ro,remount "${'$'}PART" 2>/dev/null
+                    fi
+                    if grep -q "HBOX_AUTOBOOT_START" "${'$'}IR" 2>/dev/null; then
+                        HOOKS="${'$'}HOOKS install-recovery"
+                        break
+                    fi
+                fi
+            done
+
+            # Save original launcher once before setting HOME
             CUR_HOME=${'$'}(cmd shortcut get-default-launcher 2>/dev/null | grep -oE '[a-zA-Z0-9._]+/[a-zA-Z0-9._]+' | head -n1)
             if [ -z "${'$'}CUR_HOME" ]; then
                 CUR_HOME=${'$'}(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n1)
@@ -282,6 +461,7 @@ object RootEngine {
             cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
             cmd appops set $pkg START_FOREGROUND allow >/dev/null 2>&1
             cmd appops set $pkg AUTO_START allow >/dev/null 2>&1
+            am set-inactive $pkg false >/dev/null 2>&1
             pm set-app-standby-bucket $pkg active >/dev/null 2>&1
 
             CUR_ACC=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
@@ -299,29 +479,34 @@ object RootEngine {
 
             NEW_HOME=${'$'}(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n1)
             echo "ACTIVE_HOME=${'$'}NEW_HOME"
-
-            if [ -d /data/adb/service.d ]; then
-                cat << 'BOOTSCRIPT' > $MAGISK_BOOT_SCRIPT
-#!/system/bin/sh
-while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done
-sleep 10
-am start -n $homeComp >/dev/null 2>&1
-BOOTSCRIPT
-                chmod 755 $MAGISK_BOOT_SCRIPT
-            fi
+            echo "HOOKS=${'$'}HOOKS"
         """.trimIndent()
 
-        val r = su(script, 10)
-        if (r.output.contains("ACTIVE_HOME=$pkg")) {
-            log("✓ الإقلاع الذاتي كواجهة رئيسية مفعّل (يعمل تلقائياً بدون شاشة)")
-        }
+        val r = su(script, 14)
+        val hooksLine = r.output.lines().firstOrNull { it.startsWith("HOOKS=") }?.removePrefix("HOOKS=")?.trim().orEmpty()
+        val homeOk = r.output.contains("ACTIVE_HOME=$pkg")
+        val parts = mutableListOf("DirectBoot+Job")
+        if (hooksLine.isNotBlank()) parts.add("Root: $hooksLine")
+        if (homeOk) parts.add("HOME")
+        parts.add("Accessibility")
+        log("🚀 تم تفعيل الإقلاع الذاتي PRO MAX v4 (${parts.joinToString(" + ")})")
     }
 
     fun restoreOriginalLauncher(ctx: Context, log: (String) -> Unit) {
         val pkg = ctx.packageName
         val accService = "$pkg/$pkg.AutoStartAccessibilityService"
         val script = """
-            rm -f $MAGISK_BOOT_SCRIPT 2>/dev/null
+            echo 0 > $AUTOBOOT_FLAG_FILE 2>/dev/null
+            rm -f $MAGISK_BOOT_SCRIPT /su/su.d/99_hbox_router_boot.sh /system/su.d/99_hbox_router_boot.sh /system/etc/init.d/99_hbox_router_boot 2>/dev/null
+            for IR in /vendor/bin/install-recovery.sh /system/bin/install-recovery.sh; do
+                if [ -f "${'$'}IR" ] && grep -q "HBOX_AUTOBOOT_START" "${'$'}IR" 2>/dev/null; then
+                    PART="/system"
+                    case "${'$'}IR" in /vendor/*) PART="/vendor" ;; esac
+                    mount -o rw,remount "${'$'}PART" 2>/dev/null || mount -o rw,remount / 2>/dev/null
+                    sed -i '/# HBOX_AUTOBOOT_START/,/# HBOX_AUTOBOOT_END/d' "${'$'}IR" 2>/dev/null
+                    mount -o ro,remount "${'$'}PART" 2>/dev/null
+                fi
+            done
             ORIG=${'$'}(cat $ORIG_HOME_FILE 2>/dev/null | head -n1)
             cmd role remove-role-holder --user 0 android.app.role.HOME $pkg >/dev/null 2>&1
             cmd role remove-role-holder android.app.role.HOME $pkg >/dev/null 2>&1
@@ -337,9 +522,9 @@ BOOTSCRIPT
             NEW=${'$'}(echo "${'$'}CUR" | sed "s|$accService||g; s|::|:|g; s|^:||; s|:${'$'}||")
             settings put secure enabled_accessibility_services "${'$'}NEW" >/dev/null 2>&1
         """.trimIndent()
-        val r = su(script, 8)
+        val r = su(script, 10)
         if (r.output.contains("RESTORED=")) {
-            log("🏠 تمت استعادة واجهة التيفي بوكس الأصلية")
+            log("🏠 تمت استعادة واجهة التيفي بوكس الأصلية وإيقاف سكربتات الإقلاع")
         } else {
             log("🏠 تم إلغاء تعيين التطبيق كواجهة رئيسية")
         }
@@ -564,7 +749,7 @@ BOOTSCRIPT
     /**
      * Pro Max 5 GHz + Hidden SSID Hotspot Engine with automatic safe fallback!
      */
-    private fun startHotspot(
+    fun startHotspot(
         ssid: String,
         password: String,
         band: String,
@@ -728,6 +913,8 @@ EOF
             iptables -t mangle -F HBOX_MSS 2>/dev/null; iptables -t mangle -X HBOX_MSS 2>/dev/null
             iptables -F HBOX_IN 2>/dev/null; iptables -X HBOX_IN 2>/dev/null
             iptables -F HBOX_FWD 2>/dev/null; iptables -X HBOX_FWD 2>/dev/null
+            while iptables -D FORWARD -j HBOX_BLOCK 2>/dev/null; do :; done
+            iptables -F HBOX_BLOCK 2>/dev/null; iptables -X HBOX_BLOCK 2>/dev/null
             iptables -t nat -D POSTROUTING -o hbox0 -j MASQUERADE 2>/dev/null
 
             for prio in 9900 9901 9902 10040 10050; do
@@ -740,6 +927,88 @@ EOF
             """.trimIndent(),
             12
         )
+    }
+
+    fun applyBlockedDevicesRules(ctx: Context, apIf: String) {
+        val blocked = Prefs.getBlockedMacs(ctx)
+        val macRules = blocked.joinToString("\n") { mac ->
+            "iptables -A HBOX_BLOCK -i $apIf -m mac --mac-source $mac -j DROP 2>/dev/null"
+        }
+        val cmd = """
+            while iptables -D FORWARD -j HBOX_BLOCK 2>/dev/null; do :; done
+            iptables -N HBOX_BLOCK 2>/dev/null || iptables -F HBOX_BLOCK
+            $macRules
+            if [ -n "$macRules" ]; then
+                iptables -I FORWARD 1 -j HBOX_BLOCK
+            fi
+        """.trimIndent()
+        su(cmd, 8)
+    }
+
+    /**
+     * Keeps Web Admin Control Panel (8080 & http://hbox.local -> 8080) 100% reachable
+     * even when VPN is stopped (standby) or waiting for LAN!
+     */
+    fun ensureAdminAccessFirewall(apIf: String, apIp: String, lanIf: String = "eth0") {
+        val safeApIp = apIp.ifBlank { "192.168.43.1" }
+        val safeApIf = apIf.ifBlank { "wlan0" }
+        val safeLanIf = lanIf.ifBlank { "eth0" }
+        val cmd = """
+            iptables -N HBOX_IN 2>/dev/null || iptables -F HBOX_IN
+            iptables -A HBOX_IN -i $safeApIf -p tcp --dport $WEB_PORT -j ACCEPT
+            iptables -A HBOX_IN -i $safeLanIf -p tcp --dport $WEB_PORT -j ACCEPT
+            iptables -A HBOX_IN -i $safeApIf -p tcp --dport 80 -j ACCEPT
+            iptables -A HBOX_IN -i $safeApIf -p udp --dport 67:68 -j ACCEPT
+            while iptables -D INPUT -j HBOX_IN 2>/dev/null; do :; done
+            iptables -I INPUT 1 -j HBOX_IN
+
+            iptables -t nat -N HBOX_PRE 2>/dev/null || iptables -t nat -F HBOX_PRE
+            iptables -t nat -A HBOX_PRE -d $safeApIp -p tcp --dport 80 -j REDIRECT --to-ports $WEB_PORT
+            iptables -t nat -A HBOX_PRE -d $safeApIp -p tcp --dport $WEB_PORT -j RETURN
+            while iptables -t nat -D PREROUTING -i $safeApIf -j HBOX_PRE 2>/dev/null; do :; done
+            iptables -t nat -I PREROUTING 1 -i $safeApIf -j HBOX_PRE
+        """.trimIndent()
+        su(cmd, 8)
+    }
+
+    /**
+     * Stops ONLY Xray + tun2socks + VPN routing rules while KEEPING the 5GHz Wi-Fi Hotspot
+     * and Browser Admin Panel (port 8080) 100% ALIVE so you never lose remote access!
+     */
+    fun stopVpnOnly(ctx: Context, apIf: String, apIp: String, lanIf: String, log: (String) -> Unit) {
+        clearFirewallRules()
+        su(
+            """
+            pkill -f hbox_xray_config.json >/dev/null 2>&1
+            killall libxray.so hbox_xray >/dev/null 2>&1
+            pkill -f hbox0 >/dev/null 2>&1
+            killall libtun2socks.so hbox_tun2socks >/dev/null 2>&1
+            """.trimIndent(),
+            8
+        )
+        ensureAdminAccessFirewall(apIf, apIp, lanIf)
+        applyBlockedDevicesRules(ctx, apIf.ifBlank { "wlan0" })
+        log("⏸ تم إيقاف الـ VPN فقط — شبكة البث ($apIf) ولوحة التحكم بالمتصفح (8080) ما زالتا شغالتين!")
+    }
+
+    fun pullHboxFromDownload(ctx: Context, log: (String) -> Unit): JSONObject {
+        val findRes = su("ls -t /sdcard/Download/*.hbox /storage/emulated/0/Download/*.hbox 2>/dev/null | head -n1", 6)
+        val path = findRes.output.trim()
+        if (path.isEmpty()) {
+            log("⚠ لا يوجد ملف .hbox داخل مجلد Download")
+            return JSONObject().put("ok", false).put("error", "لا يوجد ملف .hbox داخل مجلد Download")
+        }
+        val content = su("cat \"$path\"", 6).output.trim()
+        return try {
+            val dec = CryptoHbox.decrypt(content)
+            val entry = Prefs.addOrUpdateServer(ctx, dec)
+            val fname = File(path).name
+            log("✓ تم سحب وفك تشفير الملف: $fname")
+            JSONObject().put("ok", true).put("file", fname).put("uri", dec).put("server", entry)
+        } catch (e: Exception) {
+            log("❌ خطأ بفك التشفير: ${e.message}")
+            JSONObject().put("ok", false).put("error", e.message ?: "خطأ بفك التشفير")
+        }
     }
 
     fun stopRouter(log: (String) -> Unit) {
@@ -1001,6 +1270,7 @@ EOF
                 }
 
                 log("🌐 لوحة التحكم بالمتصفح: http://hbox.local أو http://$safeApIp:$WEB_PORT (وعبر LAN: http://$lanIp:$WEB_PORT)")
+                applyBlockedDevicesRules(ctx, apIf)
                 log("✅ الراوتر يعمل 24/7 — الشبكة: $ssid ($actualBand) | TTL: $ttl")
                 return ActiveSession(lanIf, lanIp, apIf, safeApIp, actualBand, mode, ttl, activeUdpMethod)
             }
@@ -1018,6 +1288,7 @@ EOF
                     """.trimIndent(),
                     8
                 )
+                applyBlockedDevicesRules(ctx, apIf)
                 log("✅ تم توجيه البث ($apIf) عبر VPN خارجي (tun0)")
                 return ActiveSession(lanIf, lanIp, apIf, apIp, actualBand, mode, ttl, "none")
             }
@@ -1034,6 +1305,7 @@ EOF
                     """.trimIndent(),
                     8
                 )
+                applyBlockedDevicesRules(ctx, apIf)
                 log("✅ البث المباشر من الـ LAN ($lanIf) بدون VPN نشط")
                 return ActiveSession(lanIf, lanIp, apIf, apIp, actualBand, mode, ttl, "none")
             }
@@ -1167,7 +1439,9 @@ EOF
             8
         ).output
         return buildString {
-            appendLine("=== فحص PRO MAX ===")
+            val ab = getAutoBootStatus(ctx)
+            appendLine("=== فحص PRO MAX v4 ===")
+            appendLine("الإقلاع الذاتي: ${ab.optString("layersText")}")
             appendLine("الروت: ${if (root) "✅ متوفر" else "❌ غير متوفر"} | Xray: $xrayVer | tun2socks: $tunOk")
             appendLine("حالة الخدمة: ${RouterService.currentState} | لوحة المتصفح: شغالة على بورت $WEB_PORT")
             appendLine(info)

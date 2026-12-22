@@ -22,7 +22,7 @@
         android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:banner="@mipmap/ic_launcher"
-        android:label="HBoxRouter PRO MAX"
+        android:label="HBoxRouter PRO MAX v4"
         android:supportsRtl="true"
         android:theme="@style/Theme.HBoxRouter"
         android:usesCleartextTraffic="true">
@@ -30,6 +30,7 @@
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation"
+            android:directBootAware="true"
             android:exported="true"
             android:launchMode="singleTask">
             <intent-filter>
@@ -43,16 +44,19 @@
 
         <service
             android:name=".RouterService"
+            android:directBootAware="true"
             android:enabled="true"
             android:exported="true" />
 
         <service
             android:name=".BootJobService"
+            android:directBootAware="true"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />
 
         <service
             android:name=".AutoStartAccessibilityService"
+            android:directBootAware="true"
             android:label="HBoxRouter AutoBoot"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true">
@@ -66,12 +70,16 @@
 
         <receiver
             android:name=".BootReceiver"
+            android:directBootAware="true"
             android:enabled="true"
             android:exported="true">
-            <intent-filter android:priority="999">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.USER_UNLOCKED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.REBOOT" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>

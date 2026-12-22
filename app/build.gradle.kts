@@ -11,8 +11,8 @@ android {
         applicationId = "com.hbox.router"
         minSdk = 21
         targetSdk = 30
-        versionCode = 30
-        versionName = "3.0-PRO-MAX"
+        versionCode = 40
+        versionName = "4.0-PRO-MAX"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

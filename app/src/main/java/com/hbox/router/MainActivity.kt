@@ -60,6 +60,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Sync prefs to DirectBoot & make sure 7-layer AutoBoot is installed immediately
+        ioScope.launch {
+            Prefs.syncToDirectBoot(this@MainActivity)
+            if (Prefs.getAutoBoot(this@MainActivity) && RootEngine.hasRoot()) {
+                RootEngine.installAutoStartPersistence(this@MainActivity, true) { RouterService.appendLog(it) }
+            }
+        }
+
         triggerAutoStartIfNeeded("HomeLaunch")
     }
 
@@ -77,12 +85,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun pushUrls() {
         val cur = RouterService.activeSession
-        val apIp = cur?.apIp?.ifBlank { "192.168.43.1" } ?: "192.168.43.1"
+        val apIp = cur?.apIp?.ifBlank { RouterService.standbyApIp } ?: RouterService.standbyApIp.ifBlank { "192.168.43.1" }
         val lanIp = cur?.lanIp.orEmpty()
+        val band = cur?.actualBand?.ifBlank { RouterService.standbyBand } ?: RouterService.standbyBand
         val info = JSONObject()
             .put("apUrl", "http://hbox.local  •  http://$apIp:${RootEngine.WEB_PORT}")
             .put("lanUrl", if (lanIp.isNotBlank()) "http://$lanIp:${RootEngine.WEB_PORT}" else "")
-            .put("band", cur?.actualBand.orEmpty())
+            .put("band", band)
         runOnUiThread {
             webView.evaluateJavascript("window.onWebUrls && window.onWebUrls($info);", null)
         }
@@ -149,12 +158,17 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun toggleRouter(jsonStr: String) {
             saveSettings(jsonStr)
-            val action = if (RouterService.currentState == "stopped") {
-                RouterService.ACTION_START
-            } else {
-                RouterService.ACTION_STOP
+            val action = when (RouterService.currentState) {
+                "stopped" -> RouterService.ACTION_START
+                "standby" -> RouterService.ACTION_HOT_RELOAD
+                else -> RouterService.ACTION_STOP_VPN_ONLY
             }
             RouterService.startServiceCompat(this@MainActivity, action)
+        }
+
+        @JavascriptInterface
+        fun fullStopRouter() {
+            RouterService.startServiceCompat(this@MainActivity, RouterService.ACTION_STOP)
         }
 
         @JavascriptInterface
@@ -239,22 +253,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun pullFromDownload() {
             ioScope.launch {
-                val findRes = RootEngine.su("ls -t /sdcard/Download/*.hbox /storage/emulated/0/Download/*.hbox 2>/dev/null | head -n1", 6)
-                val path = findRes.output.trim()
-                if (path.isEmpty()) {
-                    RouterService.appendLog("⚠ لا يوجد ملف .hbox داخل مجلد Download")
-                    return@launch
-                }
-                val content = RootEngine.su("cat \"$path\"", 6).output.trim()
-                try {
-                    val dec = CryptoHbox.decrypt(content)
-                    Prefs.addOrUpdateServer(this@MainActivity, dec)
-                    RouterService.appendLog("✓ تم سحب وفك تشفير الملف: ${File(path).name}")
+                val res = RootEngine.pullHboxFromDownload(this@MainActivity) { RouterService.appendLog(it) }
+                if (res.optBoolean("ok")) {
+                    val dec = res.optString("uri")
                     runOnUiThread {
                         webView.evaluateJavascript("window.setVlessFromNative && window.setVlessFromNative(${JSONObject.quote(dec)});", null)
                     }
-                } catch (e: Exception) {
-                    RouterService.appendLog("❌ خطأ بفك التشفير: ${e.message}")
                 }
             }
         }
