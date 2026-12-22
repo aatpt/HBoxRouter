@@ -12,7 +12,7 @@ class BootReceiver : BroadcastReceiver() {
             action == Intent.ACTION_BOOT_COMPLETED ||
             action == Intent.ACTION_USER_UNLOCKED ||
             action == Intent.ACTION_USER_PRESENT ||
-            action == Intent.ACTION_TIME_SET ||
+            action == Intent.ACTION_TIME_CHANGED ||
             action == Intent.ACTION_TIMEZONE_CHANGED ||
             action == Intent.ACTION_REBOOT ||
             action == "android.intent.action.QUICKBOOT_POWERON" ||
