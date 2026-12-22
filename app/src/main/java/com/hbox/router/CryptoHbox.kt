@@ -20,19 +20,22 @@ object CryptoHbox {
         return IvParameterSpec(iv)
     }
 
-    fun encrypt(plainVless: String): String {
+    fun encrypt(plainUri: String): String {
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
         cipher.init(Cipher.ENCRYPT_MODE, secretKey(), ivSpec())
-        val encrypted = cipher.doFinal(plainVless.trim().toByteArray(Charsets.UTF_8))
+        val encrypted = cipher.doFinal(plainUri.trim().toByteArray(Charsets.UTF_8))
         return PREFIX + Base64.encodeToString(encrypted, Base64.NO_WRAP)
     }
 
     fun decrypt(content: String): String {
         val trimmed = content.trim()
-        if (trimmed.startsWith("vless://", ignoreCase = true)) {
+        if (trimmed.startsWith("vless://", ignoreCase = true) ||
+            trimmed.startsWith("vmess://", ignoreCase = true) ||
+            trimmed.startsWith("trojan://", ignoreCase = true)
+        ) {
             return trimmed
         }
-        require(trimmed.startsWith(PREFIX)) { "صيغة ملف .hbox غير صالحة" }
+        require(trimmed.startsWith(PREFIX)) { "صيغة ملف .hbox أو الرابط غير صالحة" }
         val b64 = trimmed.removePrefix(PREFIX).trim()
         val raw = Base64.decode(b64, Base64.DEFAULT)
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")

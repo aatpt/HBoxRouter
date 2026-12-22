@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         webView = WebView(this)
+        webView.setBackgroundColor(0xFF090A0D.toInt())
         setContentView(webView)
 
         webView.settings.apply {
@@ -49,19 +50,16 @@ class MainActivity : AppCompatActivity() {
 
         RouterService.onLogListener = { line ->
             runOnUiThread {
-                val escaped = JSONObject.quote(line)
-                webView.evaluateJavascript("window.onNativeLog && window.onNativeLog($escaped);", null)
+                webView.evaluateJavascript("window.onNativeLog && window.onNativeLog(${JSONObject.quote(line)});", null)
             }
         }
         RouterService.onStateListener = { stateStr ->
             runOnUiThread {
                 webView.evaluateJavascript("window.onStateChanged && window.onStateChanged(${JSONObject.quote(stateStr)});", null)
+                pushUrls()
             }
         }
 
-        // UNSTOPPABLE HEADLESS BOOT:
-        // When Android powers on and opens HBoxRouter as the default HOME launcher (or user opens it),
-        // it AUTOMATICALLY starts the router + Watchdog immediately unless user manually pressed Stop!
         triggerAutoStartIfNeeded("HomeLaunch")
     }
 
@@ -77,20 +75,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun pushUrls() {
+        val cur = RouterService.activeSession
+        val apIp = cur?.apIp?.ifBlank { "192.168.43.1" } ?: "192.168.43.1"
+        val lanIp = cur?.lanIp.orEmpty()
+        val info = JSONObject()
+            .put("apUrl", "http://hbox.local  •  http://$apIp:${RootEngine.WEB_PORT}")
+            .put("lanUrl", if (lanIp.isNotBlank()) "http://$lanIp:${RootEngine.WEB_PORT}" else "")
+            .put("band", cur?.actualBand.orEmpty())
+        runOnUiThread {
+            webView.evaluateJavascript("window.onWebUrls && window.onWebUrls($info);", null)
+        }
+    }
+
     private fun pushInitialState() {
-        val state = JSONObject()
-            .put("ssid", Prefs.getSsid(this))
-            .put("password", Prefs.getPassword(this))
-            .put("ttl", Prefs.getTtl(this))
-            .put("autoLan", Prefs.getAutoLan(this))
-            .put("autoBoot", Prefs.getAutoBoot(this))
-            .put("gameUdp", Prefs.getGameUdp(this))
-            .put("vpnMode", Prefs.getVpnMode(this))
-            .put("vlessUri", Prefs.getVlessUri(this))
+        val state = Prefs.exportAllToJson(this)
             .put("serviceState", RouterService.currentState)
             .put("logs", RouterService.getLogsSnapshot())
-
         webView.evaluateJavascript("window.hydrateState && window.hydrateState($state);", null)
+        pushUrls()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -100,11 +103,11 @@ class MainActivity : AppCompatActivity() {
             ioScope.launch {
                 try {
                     val content = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-                    val vless = CryptoHbox.decrypt(content)
-                    Prefs.setVlessUri(this@MainActivity, vless)
+                    val dec = CryptoHbox.decrypt(content)
+                    Prefs.addOrUpdateServer(this@MainActivity, dec)
                     RouterService.appendLog("✓ تم استيراد وفك تشفير ملف .hbox بنجاح")
                     runOnUiThread {
-                        webView.evaluateJavascript("window.setVlessFromNative && window.setVlessFromNative(${JSONObject.quote(vless)});", null)
+                        webView.evaluateJavascript("window.setVlessFromNative && window.setVlessFromNative(${JSONObject.quote(dec)});", null)
                     }
                 } catch (e: Exception) {
                     RouterService.appendLog("❌ فشل استيراد الملف: ${e.message}")
@@ -125,8 +128,11 @@ class MainActivity : AppCompatActivity() {
         fun saveSettings(jsonStr: String) {
             try {
                 val o = JSONObject(jsonStr)
-                Prefs.setSsid(this@MainActivity, o.optString("ssid", "HBox-WiFi"))
+                Prefs.setSsid(this@MainActivity, o.optString("ssid", "HBox-5G"))
                 Prefs.setPassword(this@MainActivity, o.optString("password", "12345678"))
+                Prefs.setWifiBand(this@MainActivity, o.optString("wifiBand", "5ghz"))
+                Prefs.setWifiChannel(this@MainActivity, o.optInt("wifiChannel", 36))
+                Prefs.setWifiHidden(this@MainActivity, o.optBoolean("wifiHidden", false))
                 Prefs.setTtl(this@MainActivity, o.optInt("ttl", 67))
                 Prefs.setAutoLan(this@MainActivity, o.optBoolean("autoLan", true))
                 val autoBoot = o.optBoolean("autoBoot", true)
@@ -137,8 +143,7 @@ class MainActivity : AppCompatActivity() {
                 ioScope.launch {
                     RootEngine.installAutoStartPersistence(this@MainActivity, autoBoot) { RouterService.appendLog(it) }
                 }
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
@@ -161,10 +166,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openTvSettings() {
             runOnUiThread {
-                try {
-                    startActivity(Intent(Settings.ACTION_SETTINGS))
-                } catch (_: Exception) {
-                }
+                try { startActivity(Intent(Settings.ACTION_SETTINGS)) } catch (_: Exception) {}
             }
         }
 
@@ -180,8 +182,7 @@ class MainActivity : AppCompatActivity() {
                             flags = Intent.FLAG_ACTIVITY_NEW_TASK
                         }
                         startActivity(home)
-                    } catch (_: Exception) {
-                    }
+                    } catch (_: Exception) {}
                 }
             }
         }
@@ -189,15 +190,13 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun applyTtlNow(ttl: Int) {
             Prefs.setTtl(this@MainActivity, ttl)
-            ioScope.launch {
-                RootEngine.applyTtl(ttl) { RouterService.appendLog(it) }
-            }
+            ioScope.launch { RootEngine.applyTtl(ttl) { RouterService.appendLog(it) } }
         }
 
         @JavascriptInterface
         fun checkLanNow() {
             ioScope.launch {
-                RouterService.appendLog("🔌 جاري فحص وتنشيط منفذ الـ LAN (eth0)...")
+                RouterService.appendLog("🔌 جاري فحص منفذ الـ LAN (eth0)...")
                 RootEngine.detectAndPrepareLan(true, quiet = false) { RouterService.appendLog(it) }
             }
         }
@@ -205,7 +204,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun testInternetNow() {
             ioScope.launch {
-                RouterService.appendLog("🌐 جاري فحص الإنترنت (TCP) ونفق الألعاب (UDP)...")
+                RouterService.appendLog("🌐 جاري فحص الإنترنت (TCP + UDP)...")
                 RootEngine.testInternet(this@MainActivity) { RouterService.appendLog(it) }
             }
         }
@@ -213,8 +212,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun runDiagnostics() {
             ioScope.launch {
-                val report = RootEngine.runDiagnostics(this@MainActivity)
-                RouterService.appendLog(report)
+                RouterService.appendLog(RootEngine.runDiagnostics(this@MainActivity))
             }
         }
 
@@ -232,8 +230,8 @@ class MainActivity : AppCompatActivity() {
                         type = "*/*"
                     }
                     startActivityForResult(intent, REQ_IMPORT_HBOX)
-                } catch (e: Exception) {
-                    RouterService.appendLog("⚠ استخدم زر سحب من Download إذا لم يتوفر متصفح ملفات بالتيفي بوكس")
+                } catch (_: Exception) {
+                    RouterService.appendLog("⚠ استخدم زر سحب من Download أو لوحة المتصفح")
                 }
             }
         }
@@ -244,39 +242,38 @@ class MainActivity : AppCompatActivity() {
                 val findRes = RootEngine.su("ls -t /sdcard/Download/*.hbox /storage/emulated/0/Download/*.hbox 2>/dev/null | head -n1", 6)
                 val path = findRes.output.trim()
                 if (path.isEmpty()) {
-                    RouterService.appendLog("⚠ لا يوجد أي ملف .hbox داخل مجلد Download")
+                    RouterService.appendLog("⚠ لا يوجد ملف .hbox داخل مجلد Download")
                     return@launch
                 }
                 val content = RootEngine.su("cat \"$path\"", 6).output.trim()
                 try {
-                    val vless = CryptoHbox.decrypt(content)
-                    Prefs.setVlessUri(this@MainActivity, vless)
-                    val fileName = File(path).name
-                    RouterService.appendLog("✓ تم سحب وفك تشفير الملف: $fileName")
+                    val dec = CryptoHbox.decrypt(content)
+                    Prefs.addOrUpdateServer(this@MainActivity, dec)
+                    RouterService.appendLog("✓ تم سحب وفك تشفير الملف: ${File(path).name}")
                     runOnUiThread {
-                        webView.evaluateJavascript("window.setVlessFromNative && window.setVlessFromNative(${JSONObject.quote(vless)});", null)
+                        webView.evaluateJavascript("window.setVlessFromNative && window.setVlessFromNative(${JSONObject.quote(dec)});", null)
                     }
                 } catch (e: Exception) {
-                    RouterService.appendLog("❌ خطأ بفك تشفير $path: ${e.message}")
+                    RouterService.appendLog("❌ خطأ بفك التشفير: ${e.message}")
                 }
             }
         }
 
         @JavascriptInterface
-        fun exportHbox(vlessUri: String, name: String) {
+        fun exportHbox(uriStr: String, name: String) {
             ioScope.launch {
                 try {
-                    val cleanVless = vlessUri.trim()
-                    require(cleanVless.startsWith("vless://", ignoreCase = true)) { "أدخل رابط vless:// صالح أولاً" }
-                    val enc = CryptoHbox.encrypt(cleanVless)
+                    val clean = uriStr.trim()
+                    VlessParser.parseMeta(clean)
+                    val enc = CryptoHbox.encrypt(clean)
                     val safeName = name.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { "hbox_config" }
                     val dest = "/sdcard/Download/${safeName}.hbox"
                     val tmp = File(cacheDir, "${safeName}.hbox")
                     tmp.writeText(enc, Charsets.UTF_8)
                     RootEngine.su("mkdir -p /sdcard/Download && cp \"${tmp.absolutePath}\" \"$dest\" && chmod 644 \"$dest\"", 8)
-                    RouterService.appendLog("🔒 تم تشفير وحفظ الملف بنجاح: Download/${safeName}.hbox")
+                    RouterService.appendLog("🔒 تم تشفير وحفظ الملف: Download/${safeName}.hbox")
                 } catch (e: Exception) {
-                    RouterService.appendLog("❌ فشل التشفير والحفظ: ${e.message}")
+                    RouterService.appendLog("❌ فشل التشفير: ${e.message}")
                 }
             }
         }

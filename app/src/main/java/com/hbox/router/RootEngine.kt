@@ -5,6 +5,8 @@ import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.File
@@ -28,13 +30,21 @@ data class LanInfo(
     val gateway: String
 )
 
+data class HotspotResult(
+    val apIf: String,
+    val apIp: String,
+    val actualBand: String // e.g. "5 GHz (القناة 36)" or "2.4 GHz"
+)
+
 data class ActiveSession(
     val lanIf: String,
     val lanIp: String,
     val apIf: String,
+    val apIp: String,
+    val actualBand: String,
     val mode: String,
     val ttl: Int,
-    val udpMethod: String // "tun2socks", "tproxy", or "none"
+    val udpMethod: String
 )
 
 object RootEngine {
@@ -48,8 +58,8 @@ object RootEngine {
     private const val BOOT_TRACE_LOG = "/data/local/tmp/hbox_boot_trace.log"
     private const val ORIG_HOME_FILE = "/data/local/tmp/hbox_orig_home.txt"
     private const val BOOT_JOB_ID = 6709
+    const val WEB_PORT = 8080
 
-    // Safe high bit outside Android netd's bits 0..20 (0x001fffff) so it NEVER collides with netId!
     private const val UDP_MARK = "0x08000000/0x08000000"
 
     fun su(command: String, timeoutSec: Long = 15L): ShellResult {
@@ -65,10 +75,7 @@ object RootEngine {
                 try {
                     Thread.sleep(timeoutSec * 1000L)
                     timedOut.set(true)
-                    try {
-                        activeProc.destroy()
-                    } catch (_: Exception) {
-                    }
+                    try { activeProc.destroy() } catch (_: Exception) {}
                 } catch (_: InterruptedException) {
                 }
             }.apply {
@@ -88,11 +95,7 @@ object RootEngine {
             while (reader.readLine().also { line = it } != null) {
                 sb.append(line).append('\n')
             }
-            val code = try {
-                activeProc.waitFor()
-            } catch (_: Exception) {
-                -1
-            }
+            val code = try { activeProc.waitFor() } catch (_: Exception) { -1 }
             watcher.interrupt()
 
             if (timedOut.get()) {
@@ -119,11 +122,120 @@ object RootEngine {
     }
 
     /**
-     * 100% Guaranteed Headless Auto-Boot on ALL Android TV Boxes (even when BOOT_COMPLETED is blocked):
-     * - Sets HBoxRouter as the Android default HOME Launcher (Android MUST launch HOME on every power-on, even without HDMI!)
-     * - Saves original launcher safely so user can restore it with 1 click anytime.
-     * - Also activates AccessibilityService + JobScheduler + Doze Whitelist + Magisk hook (if present).
+     * Pro Max Kernel & Power Stability Tuning:
+     * Prevents Android Wi-Fi power-save, SoftAP idle shutdown, Doze throttling, and Double-NAT conntrack stalls!
      */
+    fun applyProMaxStabilityTweaks(apIf: String) {
+        su(
+            """
+            # Disable Android SoftAP auto-shutdown & Wi-Fi sleep completely
+            settings put global soft_ap_timeout_enabled 0 >/dev/null 2>&1
+            settings put global wifi_sleep_policy 2 >/dev/null 2>&1
+            settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1
+            dumpsys deviceidle disable >/dev/null 2>&1
+
+            # Disable Wi-Fi radio power-save (eliminates micro-drops with T6G wireless bridge!)
+            if [ -n "$apIf" ]; then
+                iw dev "$apIf" set power_save off >/dev/null 2>&1
+                iwconfig "$apIf" power off >/dev/null 2>&1
+                sysctl -w net.ipv6.conf.$apIf.disable_ipv6=1 >/dev/null 2>&1
+            fi
+
+            # Raise conntrack, socket buffers, and TCP keepalive for multi-device T6G router load
+            sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward
+            sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
+            sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
+            sysctl -w net.netfilter.nf_conntrack_max=32768 >/dev/null 2>&1
+            sysctl -w net.core.rmem_max=4194304 >/dev/null 2>&1
+            sysctl -w net.core.wmem_max=4194304 >/dev/null 2>&1
+            sysctl -w net.ipv4.tcp_keepalive_time=60 >/dev/null 2>&1
+            sysctl -w net.ipv4.tcp_keepalive_intvl=10 >/dev/null 2>&1
+            sysctl -w net.ipv4.tcp_keepalive_probes=6 >/dev/null 2>&1
+            sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1
+            """.trimIndent(),
+            8
+        )
+    }
+
+    fun clearSystemRam(log: (String) -> Unit): String {
+        val r = su(
+            """
+            sync
+            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+            am kill-all >/dev/null 2>&1
+            awk '/MemTotal|MemAvailable/ {print $1 " " $2}' /proc/meminfo 2>/dev/null
+            """.trimIndent(),
+            6
+        )
+        log("🧹 تم تنظيف الرام والذاكرة المؤقتة للتيفي بوكس")
+        return r.output
+    }
+
+    fun getSystemTelemetry(ctx: Context): JSONObject {
+        val cur = RouterService.activeSession
+        val raw = su(
+            """
+            MEM_TOT=${'$'}(awk '/MemTotal/ {print ${'$'}2}' /proc/meminfo 2>/dev/null)
+            MEM_AVL=${'$'}(awk '/MemAvailable/ {print ${'$'}2}' /proc/meminfo 2>/dev/null)
+            if [ -z "${'$'}MEM_AVL" ]; then
+                MEM_AVL=${'$'}(awk '/MemFree/ {print ${'$'}2}' /proc/meminfo 2>/dev/null)
+            fi
+            UP_SEC=${'$'}(cut -d. -f1 /proc/uptime 2>/dev/null)
+            TEMP=${'$'}(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+            TTL_NOW=${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null)
+            LAN_IP=${'$'}(ip -4 addr show dev eth0 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
+            echo "MEM_TOT=${'$'}MEM_TOT"
+            echo "MEM_AVL=${'$'}MEM_AVL"
+            echo "UP_SEC=${'$'}UP_SEC"
+            echo "TEMP=${'$'}TEMP"
+            echo "TTL_NOW=${'$'}TTL_NOW"
+            echo "LAN_IP=${'$'}LAN_IP"
+            """.trimIndent(),
+            5
+        ).output
+
+        val map = raw.lines().filter { it.contains("=") }.associate {
+            val i = it.indexOf('=')
+            it.substring(0, i).trim() to it.substring(i + 1).trim()
+        }
+
+        val totKb = map["MEM_TOT"]?.toLongOrNull() ?: 0L
+        val avlKb = map["MEM_AVL"]?.toLongOrNull() ?: 0L
+        val usedPct = if (totKb > 0) (((totKb - avlKb) * 100) / totKb).toInt().coerceIn(0, 100) else 0
+        val tempRaw = map["TEMP"]?.toIntOrNull() ?: 0
+        val tempC = if (tempRaw > 1000) tempRaw / 1000 else tempRaw
+
+        // Connected devices on AP interface (ARP/Neighbors table)
+        val apIf = cur?.apIf ?: "wlan0"
+        val devRaw = su("ip neigh show dev $apIf 2>/dev/null | grep -E 'REACHABLE|STALE|DELAY|PROBE'", 4).output
+        val devices = JSONArray()
+        devRaw.lines().forEach { line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size >= 4 && parts[0].contains(".")) {
+                val macIdx = parts.indexOf("lladdr")
+                val mac = if (macIdx > 0 && macIdx + 1 < parts.size) parts[macIdx + 1] else "--"
+                val st = parts.lastOrNull().orEmpty()
+                devices.put(JSONObject().put("ip", parts[0]).put("mac", mac).put("state", st))
+            }
+        }
+
+        return JSONObject()
+            .put("memTotalMb", totKb / 1024)
+            .put("memUsedMb", (totKb - avlKb) / 1024)
+            .put("memUsedPct", usedPct)
+            .put("uptimeSec", map["UP_SEC"]?.toLongOrNull() ?: 0L)
+            .put("tempC", tempC)
+            .put("ttl", map["TTL_NOW"]?.toIntOrNull() ?: Prefs.getTtl(ctx))
+            .put("lanIp", cur?.lanIp?.ifBlank { map["LAN_IP"].orEmpty() } ?: map["LAN_IP"].orEmpty())
+            .put("apIp", cur?.apIp ?: "192.168.43.1")
+            .put("apIf", cur?.apIf ?: "")
+            .put("actualBand", cur?.actualBand ?: "")
+            .put("udpMethod", cur?.udpMethod ?: "none")
+            .put("xrayAlive", isXrayAlive())
+            .put("tunAlive", isTun2SocksAlive())
+            .put("devices", devices)
+    }
+
     fun installAutoStartPersistence(ctx: Context, enable: Boolean, log: (String) -> Unit) {
         val pkg = ctx.packageName
         val homeComp = "$pkg/$pkg.MainActivity"
@@ -151,7 +263,6 @@ object RootEngine {
         }
 
         val script = """
-            # Save original HOME launcher once before replacing
             CUR_HOME=${'$'}(cmd shortcut get-default-launcher 2>/dev/null | grep -oE '[a-zA-Z0-9._]+/[a-zA-Z0-9._]+' | head -n1)
             if [ -z "${'$'}CUR_HOME" ]; then
                 CUR_HOME=${'$'}(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n1)
@@ -160,13 +271,11 @@ object RootEngine {
                 echo "${'$'}CUR_HOME" > $ORIG_HOME_FILE
             fi
 
-            # Layer 1 (UNSTOPPABLE): Set HBoxRouter as default HOME Launcher
             cmd role add-role-holder --user 0 android.app.role.HOME $pkg >/dev/null 2>&1
             cmd role add-role-holder android.app.role.HOME $pkg >/dev/null 2>&1
             cmd package set-home-activity $homeComp >/dev/null 2>&1
             pm set-home-activity $homeComp >/dev/null 2>&1
 
-            # Whitelist from Doze / Background / AutoStart limits
             dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1
             cmd appops set $pkg SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
             cmd appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1
@@ -175,7 +284,6 @@ object RootEngine {
             cmd appops set $pkg AUTO_START allow >/dev/null 2>&1
             pm set-app-standby-bucket $pkg active >/dev/null 2>&1
 
-            # Layer 2: Accessibility Service trigger
             CUR_ACC=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
             case ":${'$'}CUR_ACC:" in
                 *":$accService:"*) ;;
@@ -189,11 +297,9 @@ object RootEngine {
             esac
             settings put secure accessibility_enabled 1 >/dev/null 2>&1
 
-            # Verify active HOME launcher
             NEW_HOME=${'$'}(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n1)
             echo "ACTIVE_HOME=${'$'}NEW_HOME"
 
-            # Layer 3: Magisk boot script if present
             if [ -d /data/adb/service.d ]; then
                 cat << 'BOOTSCRIPT' > $MAGISK_BOOT_SCRIPT
 #!/system/bin/sh
@@ -207,9 +313,7 @@ BOOTSCRIPT
 
         val r = su(script, 10)
         if (r.output.contains("ACTIVE_HOME=$pkg")) {
-            log("✓ تم تعيين التطبيق كواجهة إقلاع رئيسية — سيشتغل تلقائياً عند كل تشغيل للكهرباء بدون شاشة!")
-        } else {
-            log("ℹ تم تفعيل التشغيل الذاتي (اضغط زر 🏠 بالريموت واختر HBoxRouter -> دائماً لتأكيد الإقلاع بدون شاشة)")
+            log("✓ الإقلاع الذاتي كواجهة رئيسية مفعّل (يعمل تلقائياً بدون شاشة)")
         }
     }
 
@@ -235,9 +339,9 @@ BOOTSCRIPT
         """.trimIndent()
         val r = su(script, 8)
         if (r.output.contains("RESTORED=")) {
-            log("🏠 تمت استعادة واجهة التيفي بوكس الأصلية بنجاح")
+            log("🏠 تمت استعادة واجهة التيفي بوكس الأصلية")
         } else {
-            log("🏠 تم إلغاء تعيين التطبيق كواجهة رئيسية — اضغط زر Home بالريموت")
+            log("🏠 تم إلغاء تعيين التطبيق كواجهة رئيسية")
         }
     }
 
@@ -258,9 +362,7 @@ BOOTSCRIPT
             """
             if [ -d "/sys/class/net/$apIf" ]; then
                 IP=${'$'}(ip -4 addr show dev "$apIf" 2>/dev/null | awk '/inet / {print ${'$'}2}' | head -n1)
-                if [ -n "${'$'}IP" ]; then
-                    echo "AP_UP=${'$'}IP"
-                fi
+                if [ -n "${'$'}IP" ]; then echo "AP_UP=${'$'}IP"; fi
             fi
             """.trimIndent(),
             5
@@ -369,9 +471,8 @@ BOOTSCRIPT
 
     private fun resolveServerIpv4(host: String, log: (String) -> Unit): List<String> {
         val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
-        if (ipv4Regex.matches(host)) {
-            return listOf(host)
-        }
+        if (ipv4Regex.matches(host)) return listOf(host)
+
         val result = linkedSetOf<String>()
         try {
             val all = InetAddress.getAllByName(host)
@@ -390,9 +491,9 @@ BOOTSCRIPT
         }
 
         if (result.isNotEmpty()) {
-            log("✓ تم تحديد IP السيرفر ($host): ${result.joinToString(", ")}")
+            log("✓ IP السيرفر ($host): ${result.joinToString(", ")}")
         } else {
-            log("⚠ تعذر حل اسم الدومين ($host) مسبقاً — سيحاول Xray الاتصال مباشرة")
+            log("⚠ تعذر حل الدومين ($host) مسبقاً — سيحاول Xray الاتصال مباشرة")
         }
         return result.toList()
     }
@@ -401,14 +502,10 @@ BOOTSCRIPT
         val nativeBin = File(ctx.applicationInfo.nativeLibraryDir, libName)
         if (nativeBin.exists() && nativeBin.length() > 100_000) {
             val testDirect = su("\"${nativeBin.absolutePath}\" $versionFlag 2>&1 | head -n1", 6)
-            if (testDirect.code == 0 && testDirect.output.isNotBlank()) {
-                return nativeBin.absolutePath
-            }
+            if (testDirect.code == 0 && testDirect.output.isNotBlank()) return nativeBin.absolutePath
             su("cp \"${nativeBin.absolutePath}\" $tmpPath && chmod 755 $tmpPath", 8)
             val testTmp = su("$tmpPath $versionFlag 2>&1 | head -n1", 6)
-            if (testTmp.code == 0 && testTmp.output.isNotBlank()) {
-                return tmpPath
-            }
+            if (testTmp.code == 0 && testTmp.output.isNotBlank()) return tmpPath
         }
         return null
     }
@@ -426,71 +523,150 @@ BOOTSCRIPT
         return r.output.contains("TPROXY=OK")
     }
 
-    private fun startHotspot(ssid: String, password: String, log: (String) -> Unit): String {
-        val safeSsid = ssid.replace("\"", "").ifBlank { "HBox-WiFi" }
+    private fun waitForApInterface(): Pair<String, String> {
+        for (attempt in 1..10) {
+            val check = su(
+                """
+                for cand in ap0 swlan0 softap0 wlan0 wlan1; do
+                    if [ -d "/sys/class/net/${'$'}cand" ]; then
+                        IP=${'$'}(ip -4 addr show dev "${'$'}cand" 2>/dev/null | awk '/inet / {print ${'$'}2}' | cut -d/ -f1 | head -n1)
+                        if [ -n "${'$'}IP" ]; then
+                            echo "${'$'}cand=${'$'}IP"
+                            break
+                        fi
+                    fi
+                done
+                """.trimIndent(),
+                5
+            ).output.trim()
+            if (check.contains("=")) {
+                val line = check.lines().first { it.contains("=") }
+                val idx = line.indexOf('=')
+                return line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+            }
+            Thread.sleep(500)
+        }
+        return "" to ""
+    }
+
+    private fun detectActualBand(apIf: String, requestedBand: String): String {
+        val iwOut = su("iw dev $apIf info 2>/dev/null | grep -i channel", 4).output.trim()
+        val freqMatch = Regex("""\((\d{4})\s*MHz\)""").find(iwOut)
+        val chMatch = Regex("""channel\s+(\d+)""", RegexOption.IGNORE_CASE).find(iwOut)
+        val freq = freqMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val ch = chMatch?.groupValues?.getOrNull(1)
+        if (freq != null) {
+            return if (freq >= 5000) "5 GHz (القناة ${ch ?: "?"} • ${freq}MHz)" else "2.4 GHz (القناة ${ch ?: "?"} • ${freq}MHz)"
+        }
+        return if (requestedBand == "5ghz") "5 GHz" else "2.4 GHz"
+    }
+
+    /**
+     * Pro Max 5 GHz + Hidden SSID Hotspot Engine with automatic safe fallback!
+     */
+    private fun startHotspot(
+        ssid: String,
+        password: String,
+        band: String,
+        channel: Int,
+        hidden: Boolean,
+        log: (String) -> Unit
+    ): HotspotResult {
+        val safeSsid = ssid.replace("\"", "").ifBlank { "HBox-5G" }
         val safePass = password.replace("\"", "").let { if (it.length >= 8) it else "12345678" }
 
-        su(
-            """
-            sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward
-            sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
-            sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
-            """.trimIndent(),
-            6
-        )
-
-        su("cmd wifi stop-softap >/dev/null 2>&1", 6)
+        // Force region/country code so 5GHz channels (36-48 / 149-161) are unlocked cleanly
+        su("cmd wifi force-country-code enabled US >/dev/null 2>&1; iw reg set US >/dev/null 2>&1", 5)
+        su("cmd wifi stop-softap >/dev/null 2>&1; killall hostapd dnsmasq >/dev/null 2>&1", 6)
         Thread.sleep(600)
 
-        var softApSuccess = false
-        for (retry in 1..3) {
-            val cmdRes = su("cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" 2>&1", 10)
-            if (cmdRes.code == 0 && !cmdRes.output.contains("Unknown", ignoreCase = true) && !cmdRes.output.contains("Exception", ignoreCase = true)) {
-                log("✓ تم تشغيل نقطة الاتصال ($safeSsid) عبر النظام")
-                softApSuccess = true
-                break
+        val want5g = band == "5ghz" || band == "auto"
+        val hiddenArg = if (hidden) " -x" else ""
+        val commands = mutableListOf<Pair<String, String>>()
+
+        if (want5g) {
+            if (channel >= 36) {
+                commands.add("5GHz-CH$channel" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 5 -l $channel$hiddenArg 2>&1")
             }
-            Thread.sleep(1500)
+            if (hidden) {
+                commands.add("5GHz-Hidden" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 5 -x 2>&1")
+            }
+            commands.add("5GHz" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 5 2>&1")
         }
+
+        if (band == "24ghz" || band == "auto") {
+            if (hidden) {
+                commands.add("2.4GHz-Hidden" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2 -x 2>&1")
+            }
+            commands.add("2.4GHz" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" -b 2 2>&1")
+        }
+
+        // Universal Android fallback if flags (-b / -x) are unsupported on older Android builds
+        commands.add("Default" to "cmd wifi start-softap \"$safeSsid\" wpa2 \"$safePass\" 2>&1")
 
         var apIf = ""
-        if (softApSuccess) {
-            for (attempt in 1..10) {
-                val check = su(
-                    """
-                    for cand in ap0 swlan0 softap0 wlan0 wlan1; do
-                        if [ -d "/sys/class/net/${'$'}cand" ]; then
-                            IP=${'$'}(ip -4 addr show dev "${'$'}cand" 2>/dev/null | awk '/inet / {print ${'$'}2}' | head -n1)
-                            if [ -n "${'$'}IP" ]; then
-                                echo "${'$'}cand"
-                                break
-                            fi
-                        fi
-                    done
-                    """.trimIndent(),
-                    5
-                ).output.trim()
-                if (check.isNotEmpty()) {
-                    apIf = check.lines().first().trim()
+        var apIp = ""
+        var usedLabel = ""
+
+        for ((label, cmd) in commands) {
+            val res = su(cmd, 10)
+            val errLike = res.output.contains("Unknown", true) ||
+                res.output.contains("Invalid", true) ||
+                res.output.contains("Exception", true) ||
+                res.output.contains("Error", true) ||
+                res.output.contains("Usage:", true)
+            if (res.code == 0 && !errLike) {
+                val (foundIf, foundIp) = waitForApInterface()
+                if (foundIf.isNotEmpty()) {
+                    apIf = foundIf
+                    apIp = foundIp
+                    usedLabel = label
                     break
                 }
-                Thread.sleep(500)
             }
+            su("cmd wifi stop-softap >/dev/null 2>&1", 4)
+            Thread.sleep(400)
         }
 
+        // If 5GHz was explicitly requested and system softap failed to run on 5GHz, try hostapd 5GHz directly
         if (apIf.isEmpty()) {
-            log("ℹ محاولة تشغيل نقطة الاتصال عبر hostapd...")
-            val hostapdConf = """
+            log("ℹ تشغيل نقطة الاتصال عبر hostapd المباشر...")
+            val use5gHostapd = want5g
+            val hostapdCh = if (use5gHostapd) (if (channel >= 36) channel else 36) else (if (channel in 1..11) channel else 6)
+            val hostapdConf = if (use5gHostapd) {
+                """
                 interface=wlan0
                 driver=nl80211
+                country_code=US
                 ssid=$safeSsid
-                hw_mode=g
-                channel=6
+                ignore_broadcast_ssid=${if (hidden) 1 else 0}
+                hw_mode=a
+                channel=$hostapdCh
+                ieee80211n=1
+                ieee80211ac=1
+                wmm_enabled=1
                 wpa=2
                 wpa_passphrase=$safePass
                 wpa_key_mgmt=WPA-PSK
                 rsn_pairwise=CCMP
-            """.trimIndent()
+                """.trimIndent()
+            } else {
+                """
+                interface=wlan0
+                driver=nl80211
+                ssid=$safeSsid
+                ignore_broadcast_ssid=${if (hidden) 1 else 0}
+                hw_mode=g
+                channel=$hostapdCh
+                ieee80211n=1
+                wmm_enabled=1
+                wpa=2
+                wpa_passphrase=$safePass
+                wpa_key_mgmt=WPA-PSK
+                rsn_pairwise=CCMP
+                """.trimIndent()
+            }
+
             su(
                 """
                 svc wifi disable >/dev/null 2>&1
@@ -501,28 +677,34 @@ EOF
                 ip link set wlan0 up >/dev/null 2>&1
                 ip addr flush dev wlan0 >/dev/null 2>&1
                 ip addr add 192.168.43.1/24 dev wlan0 >/dev/null 2>&1
-                killall hostapd >/dev/null 2>&1
                 nohup hostapd -B $HOSTAPD_CFG </dev/null >/dev/null 2>&1 &
                 if command -v dnsmasq >/dev/null 2>&1; then
-                    killall dnsmasq >/dev/null 2>&1
                     nohup dnsmasq --interface=wlan0 --bind-interfaces --dhcp-range=192.168.43.10,192.168.43.200,12h --dhcp-option=3,192.168.43.1 --dhcp-option=6,192.168.43.1 </dev/null >/dev/null 2>&1 &
                 fi
                 """.trimIndent(),
                 10
             )
-            Thread.sleep(1200)
+            Thread.sleep(1300)
             if (isHotspotAlive("wlan0")) {
                 apIf = "wlan0"
+                apIp = "192.168.43.1"
+                usedLabel = if (use5gHostapd) "hostapd-5GHz" else "hostapd-2.4GHz"
             }
         }
 
         if (apIf.isNotEmpty()) {
-            su("sysctl -w net.ipv6.conf.$apIf.disable_ipv6=1 >/dev/null 2>&1", 4)
-            log("✓ واجهة بث الواي فاي النشطة: $apIf")
-        } else {
-            log("⏳ لم تجهز واجهة بث الواي فاي بعد — سيعيد المراقب المحاولة تلقائياً")
+            applyProMaxStabilityTweaks(apIf)
+            val actualBand = detectActualBand(apIf, band)
+            val hidTag = if (hidden) " • مخفية" else ""
+            log("✓ تم تشغيل بث الواي فاي ($safeSsid$hidTag) [$usedLabel] | $actualBand | $apIf ($apIp)")
+            if (band == "5ghz" && actualBand.startsWith("2.4")) {
+                log("ℹ ملاحظة: شريحة الواي فاي بهذا البوكس اشتغلت على 2.4GHz تلقائياً لعدم دعم 5GHz AP بالدرايفر")
+            }
+            return HotspotResult(apIf, apIp, actualBand)
         }
-        return apIf
+
+        log("⏳ لم تجهز واجهة الواي فاي بعد — سيعيد المراقب المحاولة تلقائياً")
+        return HotspotResult("", "", "")
     }
 
     fun clearFirewallRules() {
@@ -537,11 +719,13 @@ EOF
             while iptables -t nat -D OUTPUT -j HBOX_OUT 2>/dev/null; do :; done
             while iptables -D INPUT -j HBOX_IN 2>/dev/null; do :; done
             while iptables -D FORWARD -j HBOX_FWD 2>/dev/null; do :; done
+            while iptables -t mangle -D FORWARD -j HBOX_MSS 2>/dev/null; do :; done
             while iptables -t mangle -D PREROUTING -j HBOX_UDP 2>/dev/null; do :; done
 
             iptables -t nat -F HBOX_PRE 2>/dev/null; iptables -t nat -X HBOX_PRE 2>/dev/null
             iptables -t nat -F HBOX_OUT 2>/dev/null; iptables -t nat -X HBOX_OUT 2>/dev/null
             iptables -t mangle -F HBOX_UDP 2>/dev/null; iptables -t mangle -X HBOX_UDP 2>/dev/null
+            iptables -t mangle -F HBOX_MSS 2>/dev/null; iptables -t mangle -X HBOX_MSS 2>/dev/null
             iptables -F HBOX_IN 2>/dev/null; iptables -X HBOX_IN 2>/dev/null
             iptables -F HBOX_FWD 2>/dev/null; iptables -X HBOX_FWD 2>/dev/null
             iptables -t nat -D POSTROUTING -o hbox0 -j MASQUERADE 2>/dev/null
@@ -571,89 +755,97 @@ EOF
             """.trimIndent(),
             10
         )
-        log("⏹ تم إيقاف الراوتر ونواة VLESS ونفق الألعاب وتنظيف قواعد التوجيه")
+        log("⏹ تم إيقاف الراوتر ونواة Xray ونفق الألعاب وتنظيف قواعد التوجيه")
     }
 
-    fun startRouter(ctx: Context, log: (String) -> Unit): ActiveSession? {
-        if (!hasRoot()) {
-            log("❌ صلاحية الروت (SU) غير متوفرة حالياً!")
-            return null
-        }
-
+    /**
+     * Surgical VPN + Firewall activation WITHOUT restarting the Wi-Fi hotspot!
+     * Allows instant server switching from the phone browser with ZERO Wi-Fi disconnect for T6G!
+     */
+    fun activateVpnStack(
+        ctx: Context,
+        lanIf: String,
+        lanIp: String,
+        apIf: String,
+        apIp: String,
+        actualBand: String,
+        log: (String) -> Unit
+    ): ActiveSession? {
         clearFirewallRules()
         su("pkill -f hbox_xray_config.json >/dev/null 2>&1; killall libxray.so hbox_xray libtun2socks.so hbox_tun2socks >/dev/null 2>&1", 6)
 
         val ttl = Prefs.getTtl(ctx)
         val ssid = Prefs.getSsid(ctx)
-        val pass = Prefs.getPassword(ctx)
         val mode = Prefs.getVpnMode(ctx)
-        val autoLan = Prefs.getAutoLan(ctx)
         val enableGameUdp = Prefs.getGameUdp(ctx)
 
-        installAutoStartPersistence(ctx, Prefs.getAutoBoot(ctx), log)
-
-        // 1. Apply TTL
         applyTtl(ttl, log)
 
-        // 2. Check & prepare LAN (eth0)
-        val lan = detectAndPrepareLan(autoLan, quiet = false, log = log)
-        if (lan.ip.isBlank()) {
-            log("⏳ الـ LAN لم يسحب IP بعد — سيعيد المراقب المحاولة تلقائياً بمجرد جهوزية الراوتر")
-            return null
-        }
-        val lanIf = lan.iface
+        // Always allow Web Admin Control Panel (8080 & port 80 -> 8080) from both AP (T6G) and LAN!
+        val webAllowRules = """
+            iptables -N HBOX_IN 2>/dev/null || iptables -F HBOX_IN
+            iptables -A HBOX_IN -i $apIf -p tcp --dport $WEB_PORT -j ACCEPT
+            iptables -A HBOX_IN -i $lanIf -p tcp --dport $WEB_PORT -j ACCEPT
+            iptables -A HBOX_IN -i $apIf -p tcp --dport 80 -j ACCEPT
+            iptables -A HBOX_IN -i $apIf -p tcp --dport 12345 -j ACCEPT
+            iptables -A HBOX_IN -i $apIf -p udp --dport 1053 -j ACCEPT
+            iptables -A HBOX_IN -i $apIf -p tcp --dport 1053 -j ACCEPT
+            iptables -A HBOX_IN -i $apIf -p udp --dport 12346 -j ACCEPT
+            iptables -A HBOX_IN -i $apIf -p udp --dport 67:68 -j ACCEPT
+            iptables -I INPUT 1 -j HBOX_IN
 
-        // 3. Start Hotspot (HBox-WiFi)
-        val apIf = startHotspot(ssid, pass, log)
-        if (apIf.isBlank()) {
-            return null
-        }
+            # Clamp TCP MSS on FORWARD to prevent double-NAT stalls behind T6G!
+            iptables -t mangle -N HBOX_MSS 2>/dev/null || iptables -t mangle -F HBOX_MSS
+            iptables -t mangle -A HBOX_MSS -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+            iptables -t mangle -I FORWARD 1 -j HBOX_MSS
+        """.trimIndent()
 
-        // 4. Configure mode
         when (mode) {
             "vless" -> {
-                val vlessUri = Prefs.getVlessUri(ctx)
-                if (vlessUri.isBlank()) {
-                    log("❌ لا يوجد رابط VLESS! أضف رابطاً أو استورد ملف .hbox")
+                val rawUri = Prefs.getVlessUri(ctx)
+                if (rawUri.isBlank()) {
+                    log("❌ لا يوجد رابط سيرفر (VLESS / VMess / Trojan)!")
                     return null
                 }
 
                 val parsed = try {
-                    VlessParser.parse(vlessUri)
+                    VlessParser.parseMeta(rawUri)
                 } catch (e: Exception) {
-                    log("❌ خطأ في صيغة رابط VLESS: ${e.message}")
+                    log("❌ خطأ في صيغة الرابط: ${e.message}")
                     return null
                 }
 
                 val xrayBin = prepareNativeBinary(ctx, "libxray.so", XRAY_TMP_BIN, "version")
                 if (xrayBin == null) {
-                    log("❌ نواة Xray غير موجودة أو غير متوافقة (${Build.SUPPORTED_ABIS.joinToString()})")
+                    log("❌ نواة Xray غير موجودة (${Build.SUPPORTED_ABIS.joinToString()})")
                     return null
                 }
 
                 val verOut = su("\"$xrayBin\" version 2>&1 | head -n1", 5).output.trim()
-                log("✓ نواة Xray الجاهزة: $verOut")
+                log("✓ نواة Xray: $verOut")
 
                 val serverIps = resolveServerIpv4(parsed.address, log)
 
-                // Check tun2socks first (PRIMARY for Game UDP: works on all Android kernels without netd TPROXY conflicts!)
                 val tunBin = if (enableGameUdp) prepareNativeBinary(ctx, "libtun2socks.so", TUN_TMP_BIN, "-version") else null
                 val fallbackTproxy = enableGameUdp && (tunBin == null) && checkKernelTproxySupport()
 
                 val configJson = VlessParser.buildXrayConfig(
-                    rawUri = vlessUri,
+                    rawUri = rawUri,
                     resolvedServerIp = serverIps.firstOrNull(),
+                    apIp = apIp.ifBlank { "192.168.43.1" },
                     enableUdpTproxy = fallbackTproxy
                 )
                 val cfgFile = File(ctx.cacheDir, "hbox_xray_config.json")
                 cfgFile.writeText(configJson, Charsets.UTF_8)
 
+                // Launch Xray with tuned Go GC + high file descriptor limit for T6G multi-client load!
                 su(
                     """
                     cp "${cfgFile.absolutePath}" $XRAY_CFG
                     chmod 644 $XRAY_CFG
                     rm -f $XRAY_LOG
-                    nohup "$xrayBin" run -c $XRAY_CFG </dev/null > $XRAY_LOG 2>&1 &
+                    ulimit -n 16384 2>/dev/null
+                    GOGC=40 GOMEMLIMIT=180MiB nohup "$xrayBin" run -c $XRAY_CFG </dev/null > $XRAY_LOG 2>&1 &
                     """.trimIndent(),
                     8
                 )
@@ -662,14 +854,12 @@ EOF
                 val xrayLogContent = su("cat $XRAY_LOG 2>/dev/null", 5).output.trim()
 
                 if (!isXrayAlive() || xrayLogContent.contains("Failed to start", ignoreCase = true)) {
-                    log("❌ تعذر تشغيل نواة VLESS:")
-                    if (xrayLogContent.isNotEmpty()) {
-                        log(xrayLogContent)
-                    }
+                    log("❌ تعذر تشغيل نواة Xray:")
+                    if (xrayLogContent.isNotEmpty()) log(xrayLogContent)
                     return null
                 }
 
-                log("✓ نواة VLESS تعمل بنجاح (بورت ${parsed.port} | ${parsed.security.uppercase()} | ${parsed.type.uppercase()})")
+                log("✓ النواة تعمل بنجاح (${parsed.protocol.uppercase()} | بورت ${parsed.port} | ${parsed.security.uppercase()} | ${parsed.type.uppercase()})")
 
                 val bypassServerPre = serverIps.joinToString("\n") { ip ->
                     "iptables -t nat -A HBOX_PRE -d $ip -j RETURN"
@@ -681,19 +871,17 @@ EOF
                     "iptables -t mangle -A HBOX_UDP -d $ip -j RETURN"
                 }
                 val hasResolvedIp = if (serverIps.isNotEmpty()) "1" else "0"
+                val safeApIp = apIp.ifBlank { "192.168.43.1" }
 
-                // Base TCP + DNS transparent routing (proven 38.6 Mbps!)
                 val fwScript = """
-                    iptables -N HBOX_IN 2>/dev/null || iptables -F HBOX_IN
-                    iptables -A HBOX_IN -i $apIf -p tcp --dport 12345 -j ACCEPT
-                    iptables -A HBOX_IN -i $apIf -p udp --dport 1053 -j ACCEPT
-                    iptables -A HBOX_IN -i $apIf -p tcp --dport 1053 -j ACCEPT
-                    iptables -A HBOX_IN -i $apIf -p udp --dport 12346 -j ACCEPT
-                    iptables -A HBOX_IN -i $apIf -p udp --dport 67:68 -j ACCEPT
-                    iptables -I INPUT 1 -j HBOX_IN
+                    $webAllowRules
 
-                    # Hotspot clients (PREROUTING on apIf) - DNS + TCP -> Xray
+                    # Hotspot clients (PREROUTING on $apIf)
                     iptables -t nat -N HBOX_PRE 2>/dev/null || iptables -t nat -F HBOX_PRE
+                    # Redirect http://hbox.local (port 80 to TV Box AP IP) -> Web Admin Panel 8080!
+                    iptables -t nat -A HBOX_PRE -d $safeApIp -p tcp --dport 80 -j REDIRECT --to-ports $WEB_PORT
+                    iptables -t nat -A HBOX_PRE -d $safeApIp -p tcp --dport $WEB_PORT -j RETURN
+                    # Redirect client DNS to Xray DNS-over-TCP (port 1053)
                     iptables -t nat -A HBOX_PRE -p udp --dport 53 -j REDIRECT --to-ports 1053
                     iptables -t nat -A HBOX_PRE -p tcp --dport 53 -j REDIRECT --to-ports 1053
                     for net in 0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
@@ -717,7 +905,7 @@ EOF
                         iptables -t nat -I OUTPUT 1 -j HBOX_OUT
                     fi
 
-                    # Forward base rules + drop QUIC UDP 443 so browsers stay on fast TCP
+                    # Drop QUIC UDP 443 so browsers use fast TCP
                     iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
                     iptables -A HBOX_FWD -i $apIf -p udp --dport 443 -j DROP
                     iptables -A HBOX_FWD -i $apIf -o $lanIf -j ACCEPT
@@ -728,17 +916,16 @@ EOF
                 """.trimIndent()
                 su(fwScript, 12)
 
-                // Safe Game UDP Tunnel (strictly iif $apIf + high non-conflicting bit 0x08000000/0x08000000!)
+                // Full Game UDP Tunnel (strictly isolated from TCP!)
                 var activeUdpMethod = "none"
                 if (enableGameUdp) {
                     if (tunBin != null) {
                         val startTunScript = """
                             mkdir -p /dev/net
-                            if [ ! -e /dev/net/tun ] && [ -e /dev/tun ]; then
-                                ln -sf /dev/tun /dev/net/tun
-                            fi
+                            if [ ! -e /dev/net/tun ] && [ -e /dev/tun ]; then ln -sf /dev/tun /dev/net/tun; fi
                             rm -f $TUN_LOG
-                            nohup "$tunBin" -device tun://hbox0 -proxy socks5://127.0.0.1:10808 -mtu 1400 -loglevel warning </dev/null > $TUN_LOG 2>&1 &
+                            ulimit -n 16384 2>/dev/null
+                            GOGC=40 GOMEMLIMIT=90MiB nohup "$tunBin" -device tun://hbox0 -proxy socks5://127.0.0.1:10808 -mtu 1400 -udp-timeout 30s -loglevel warning </dev/null > $TUN_LOG 2>&1 &
                         """.trimIndent()
                         su(startTunScript, 8)
 
@@ -756,21 +943,16 @@ EOF
                             val tunRouteScript = """
                                 ip addr replace 10.255.0.1/30 dev hbox0
                                 ip link set hbox0 up mtu 1400
-                                sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
-                                sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
                                 sysctl -w net.ipv4.conf.hbox0.rp_filter=0 >/dev/null 2>&1
                                 sysctl -w net.ipv4.conf.$apIf.rp_filter=0 >/dev/null 2>&1
 
                                 AP_SUBNET=${'$'}(ip -4 route show table all dev "$apIf" proto kernel 2>/dev/null | awk '{print ${'$'}1}' | grep '/' | head -n1)
-                                echo "AP_SUBNET=${'$'}AP_SUBNET"
-
                                 ip route flush table 101 2>/dev/null
                                 if [ -n "${'$'}AP_SUBNET" ]; then
                                     ip route replace "${'$'}AP_SUBNET" dev "$apIf" table 101
                                 fi
                                 ip route replace default dev hbox0 table 101
 
-                                # Mark ONLY public Game UDP coming FROM hotspot clients ($apIf) using high unused bit 0x08000000
                                 iptables -t mangle -N HBOX_UDP 2>/dev/null || iptables -t mangle -F HBOX_UDP
                                 iptables -t mangle -A HBOX_UDP -p udp --dport 53 -j RETURN
                                 iptables -t mangle -A HBOX_UDP -p udp --dport 67:68 -j RETURN
@@ -782,23 +964,18 @@ EOF
                                 iptables -t mangle -A HBOX_UDP -p udp -j MARK --set-xmark $UDP_MARK
                                 iptables -t mangle -A PREROUTING -i $apIf -p udp -j HBOX_UDP
 
-                                # Strictly scoped ip rules: NEVER touches TCP, NEVER touches TV Box OUTPUT or eth0!
                                 ip rule add iif $apIf fwmark $UDP_MARK lookup 101 priority 9900
                                 if [ -n "${'$'}AP_SUBNET" ]; then
                                     ip rule add iif hbox0 to "${'$'}AP_SUBNET" lookup 101 priority 9901
                                 fi
 
-                                # Allow forwarding between hotspot and hbox0 + MASQUERADE to 10.255.0.1
                                 iptables -I HBOX_FWD 2 -i $apIf -o hbox0 -j ACCEPT
                                 iptables -I HBOX_FWD 3 -i hbox0 -o $apIf -j ACCEPT
                                 iptables -t nat -C POSTROUTING -o hbox0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o hbox0 -j MASQUERADE
                             """.trimIndent()
                             su(tunRouteScript, 10)
                             activeUdpMethod = "tun2socks"
-                            log("🎮 تم تفعيل نفق الألعاب UDP (ببجي/مكالمات) عبر TUN hbox0 بعزل كامل عن الـ TCP!")
-                        } else {
-                            val tunErr = su("cat $TUN_LOG 2>/dev/null", 4).output.trim()
-                            log("⚠ تعذر إنشاء واجهة TUN للألعاب: ${tunErr.ifBlank { "/dev/tun غير متاح" }}")
+                            log("🎮 نفق الألعاب UDP (ببجي/مكالمات) يعمل عبر hbox0")
                         }
                     } else if (fallbackTproxy) {
                         val tproxyScript = """
@@ -819,22 +996,19 @@ EOF
                         """.trimIndent()
                         su(tproxyScript, 10)
                         activeUdpMethod = "tproxy"
-                        log("🎮 تم تفعيل نفق الألعاب UDP عبر TPROXY المعزول")
+                        log("🎮 نفق الألعاب UDP يعمل عبر TPROXY")
                     }
                 }
 
-                log("✓ التوجيه الشفاف جاهز (TCP→12345 | DNS→1053 | UDP→$activeUdpMethod) بين $lanIf و $apIf")
-                log("✅ الراوتر يعمل الآن 24/7 — الشبكة: $ssid | TTL: $ttl | LAN: $lanIf (${lan.ip})")
-                return ActiveSession(lanIf, lan.ip, apIf, mode, ttl, activeUdpMethod)
+                log("🌐 لوحة التحكم بالمتصفح: http://hbox.local أو http://$safeApIp:$WEB_PORT (وعبر LAN: http://$lanIp:$WEB_PORT)")
+                log("✅ الراوتر يعمل 24/7 — الشبكة: $ssid ($actualBand) | TTL: $ttl")
+                return ActiveSession(lanIf, lanIp, apIf, safeApIp, actualBand, mode, ttl, activeUdpMethod)
             }
 
             "tun0" -> {
-                val tunCheck = su("ip link show tun0 2>/dev/null", 5).code == 0
-                if (!tunCheck) {
-                    log("⚠ واجهة tun0 غير نشطة — شغّل تطبيق الـ VPN الخارجي أولاً")
-                }
                 su(
                     """
+                    $webAllowRules
                     iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
                     iptables -A HBOX_FWD -i $apIf -o tun0 -j ACCEPT
                     iptables -A HBOX_FWD -i tun0 -o $apIf -m state --state RELATED,ESTABLISHED -j ACCEPT
@@ -844,14 +1018,14 @@ EOF
                     """.trimIndent(),
                     8
                 )
-                log("✓ تم توجيه البث ($apIf) عبر VPN خارجي (tun0)")
-                log("✅ الراوتر يعمل الآن 24/7 — الشبكة: $ssid | TTL: $ttl")
-                return ActiveSession(lanIf, lan.ip, apIf, mode, ttl, "none")
+                log("✅ تم توجيه البث ($apIf) عبر VPN خارجي (tun0)")
+                return ActiveSession(lanIf, lanIp, apIf, apIp, actualBand, mode, ttl, "none")
             }
 
             else -> {
                 su(
                     """
+                    $webAllowRules
                     iptables -N HBOX_FWD 2>/dev/null || iptables -F HBOX_FWD
                     iptables -A HBOX_FWD -i $apIf -o $lanIf -j ACCEPT
                     iptables -A HBOX_FWD -i $lanIf -o $apIf -m state --state RELATED,ESTABLISHED -j ACCEPT
@@ -860,17 +1034,44 @@ EOF
                     """.trimIndent(),
                     8
                 )
-                log("✓ تم تفعيل البث المباشر من الـ LAN ($lanIf) إلى ($apIf) بدون VPN")
-                log("✅ الراوتر يعمل الآن 24/7 — الشبكة: $ssid | TTL: $ttl")
-                return ActiveSession(lanIf, lan.ip, apIf, mode, ttl, "none")
+                log("✅ البث المباشر من الـ LAN ($lanIf) بدون VPN نشط")
+                return ActiveSession(lanIf, lanIp, apIf, apIp, actualBand, mode, ttl, "none")
             }
         }
     }
 
-    /**
-     * Real end-to-end UDP test through local Xray SOCKS5 (127.0.0.1:10808 -> VLESS -> 8.8.8.8:53 UDP).
-     * Confirms whether the VPS & VLESS tunnel truly pass UDP packets for PUBG Mobile.
-     */
+    fun startRouter(ctx: Context, log: (String) -> Unit): ActiveSession? {
+        if (!hasRoot()) {
+            log("❌ صلاحية الروت (SU) غير متوفرة!")
+            return null
+        }
+
+        installAutoStartPersistence(ctx, Prefs.getAutoBoot(ctx), log)
+
+        val lan = detectAndPrepareLan(Prefs.getAutoLan(ctx), quiet = false, log = log)
+        if (lan.ip.isBlank()) {
+            log("⏳ الـ LAN لم يسحب IP بعد — بانتظار راوتر الشريحة...")
+            return null
+        }
+
+        val hs = startHotspot(
+            ssid = Prefs.getSsid(ctx),
+            password = Prefs.getPassword(ctx),
+            band = Prefs.getWifiBand(ctx),
+            channel = Prefs.getWifiChannel(ctx),
+            hidden = Prefs.getWifiHidden(ctx),
+            log = log
+        )
+        if (hs.apIf.isBlank()) return null
+
+        return activateVpnStack(ctx, lan.iface, lan.ip, hs.apIf, hs.apIp, hs.actualBand, log)
+    }
+
+    fun rebootTvBox(log: (String) -> Unit) {
+        log("🔄 جاري إعادة تشغيل التيفي بوكس عن بُعد...")
+        su("svc power reboot || reboot", 5)
+    }
+
     private fun testSocks5Udp(): Long {
         val ctrl = Socket()
         var udp: DatagramSocket? = null
@@ -881,29 +1082,24 @@ EOF
             val out = ctrl.getOutputStream()
             val inp = ctrl.getInputStream()
 
-            // SOCKS5 greeting: VER=5, NMETHODS=1, NO_AUTH=0
             out.write(byteArrayOf(5, 1, 0))
             out.flush()
             val gResp = ByteArray(2)
             if (inp.read(gResp) != 2 || gResp[0].toInt() != 5 || gResp[1].toInt() != 0) return -1L
 
-            // SOCKS5 UDP ASSOCIATE: VER=5, CMD=3, RSV=0, ATYP=1, 0.0.0.0:0
             out.write(byteArrayOf(5, 3, 0, 1, 0, 0, 0, 0, 0, 0))
             out.flush()
             val uResp = ByteArray(10)
             if (inp.read(uResp) < 10 || uResp[1].toInt() != 0) return -1L
             val relayPort = ((uResp[8].toInt() and 0xFF) shl 8) or (uResp[9].toInt() and 0xFF)
 
-            // Build minimal DNS query for google.com to 8.8.8.8:53 wrapped in SOCKS5 UDP header
             val dnsQuery = byteArrayOf(
                 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x06, 'g'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'g'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
                 0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0x00,
                 0x00, 0x01, 0x00, 0x01
             )
-            val socksUdpHdr = byteArrayOf(0, 0, 0, 1, 8, 8, 8, 8, 0, 53)
-            val payload = socksUdpHdr + dnsQuery
-
+            val payload = byteArrayOf(0, 0, 0, 1, 8, 8, 8, 8, 0, 53) + dnsQuery
             udp = DatagramSocket()
             udp.soTimeout = 4000
             udp.send(DatagramPacket(payload, payload.size, InetAddress.getByName("127.0.0.1"), relayPort))
@@ -920,7 +1116,9 @@ EOF
         }
     }
 
-    fun testInternet(ctx: Context, log: (String) -> Unit) {
+    fun testInternet(ctx: Context, log: (String) -> Unit): JSONObject {
+        var tcpMs = -1L
+        var udpMs = -1L
         try {
             val start = System.currentTimeMillis()
             val conn = URL("http://cp.cloudflare.com/generate_204").openConnection() as HttpURLConnection
@@ -931,42 +1129,24 @@ EOF
             val ms = System.currentTimeMillis() - start
             conn.disconnect()
             if (code in 200..399) {
-                log("🌐 فحص الإنترنت (TCP): ممتاز! متصل ويعمل (${ms}ms)")
+                tcpMs = ms
+                log("🌐 فحص الإنترنت (TCP): ممتاز! (${ms}ms)")
             } else {
-                log("⚠ فحص الإنترنت: استجابة غير متوقعة (HTTP $code)")
+                log("⚠ فحص الإنترنت: استجابة HTTP $code")
             }
         } catch (e: Exception) {
-            log("❌ فحص الإنترنت: فشل الاتصال (${e.message})")
-            try {
-                val parsed = VlessParser.parse(Prefs.getVlessUri(ctx))
-                val s = Socket()
-                val t0 = System.currentTimeMillis()
-                s.connect(InetSocketAddress(parsed.address, parsed.port), 4000)
-                val ms = System.currentTimeMillis() - t0
-                s.close()
-                log("ℹ اتصال TCP المباشر بالسيرفر (${parsed.address}:${parsed.port}): ناجح (${ms}ms)")
-            } catch (e2: Exception) {
-                log("❌ اتصال TCP المباشر بالسيرفر فشل: ${e2.message}")
-            }
-            val xrayTail = su("tail -n 5 $XRAY_LOG 2>/dev/null", 5).output.trim()
-            if (xrayTail.isNotEmpty()) log("📋 آخر سجل Xray:\n$xrayTail")
-            return
+            log("❌ فحص الإنترنت: فشل (${e.message})")
         }
 
-        // End-to-end Game UDP test through VLESS + TUN check
-        val udpMs = testSocks5Udp()
-        val tunAlive = isTun2SocksAlive()
-        val hasTproxy = su("iptables -t mangle -S HBOX_UDP 2>/dev/null | grep -q TPROXY && echo YES", 4).output.contains("YES")
-        if (udpMs > 0) {
-            val eng = when {
-                tunAlive -> "TUN hbox0"
-                hasTproxy -> "TPROXY"
-                else -> "غير مفعل"
+        if (tcpMs > 0) {
+            udpMs = testSocks5Udp()
+            if (udpMs > 0) {
+                log("🎮 فحص نفق الألعاب (UDP): ممتاز! (${udpMs}ms)")
+            } else {
+                log("⚠ فحص UDP عبر السيرفر لم يستجب")
             }
-            log("🎮 فحص نفق الألعاب (UDP عبر VLESS): ممتاز! (${udpMs}ms | المحرك: $eng)")
-        } else {
-            log("⚠ فحص UDP عبر السيرفر فشل — تأكد أن خيار نفق الألعاب مفعّل وأن السيرفر يدعم UDP")
         }
+        return JSONObject().put("tcpMs", tcpMs).put("udpMs", udpMs)
     }
 
     fun runDiagnostics(ctx: Context): String {
@@ -977,23 +1157,19 @@ EOF
         val tunOk = if (nativeTun.exists()) "✅ متوفر" else "❌ غير موجود"
         val info = su(
             """
-            echo "Android: ${'$'}(getprop ro.build.version.release) (SDK ${'$'}(getprop ro.build.version.sdk))"
-            echo "ABI: ${'$'}(getprop ro.product.cpu.abi)"
-            echo "TTL الحالي: ${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null)"
-            echo "واجهة الإقلاع (HOME): ${'$'}(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n1)"
+            echo "Android: ${'$'}(getprop ro.build.version.release) (SDK ${'$'}(getprop ro.build.version.sdk)) | ABI: ${'$'}(getprop ro.product.cpu.abi)"
+            echo "TTL: ${'$'}(cat /proc/sys/net/ipv4/ip_default_ttl 2>/dev/null) | SoftAP Timeout: ${'$'}(settings get global soft_ap_timeout_enabled 2>/dev/null)"
+            echo "دعم 5GHz بالهاردوير:"
+            iw list 2>/dev/null | grep -E "Band 2|5180 MHz|5745 MHz" | head -n3 || echo "  (غير متاح عبر iw)"
             echo "واجهات الشبكة:"
             ip -4 -o addr show 2>/dev/null | awk '{print "  - " ${'$'}2 ": " ${'$'}4}'
-            echo "سجل الإقلاع:"
-            tail -n 3 $BOOT_TRACE_LOG 2>/dev/null
             """.trimIndent(),
             8
         ).output
         return buildString {
-            appendLine("=== فحص الجهاز والروت والإقلاع ===")
-            appendLine("حالة الروت: ${if (root) "✅ متوفر (SU)" else "❌ غير متوفر"}")
-            appendLine("نواة Xray: $xrayVer")
-            appendLine("محرك الألعاب tun2socks: $tunOk (hbox0=${if (isTun2SocksAlive()) "نشط" else "متوقف"})")
-            appendLine("حالة الخدمة بالذاكرة: ${RouterService.currentState}")
+            appendLine("=== فحص PRO MAX ===")
+            appendLine("الروت: ${if (root) "✅ متوفر" else "❌ غير متوفر"} | Xray: $xrayVer | tun2socks: $tunOk")
+            appendLine("حالة الخدمة: ${RouterService.currentState} | لوحة المتصفح: شغالة على بورت $WEB_PORT")
             appendLine(info)
         }.trim()
     }

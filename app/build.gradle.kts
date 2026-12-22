@@ -11,8 +11,8 @@ android {
         applicationId = "com.hbox.router"
         minSdk = 21
         targetSdk = 30
-        versionCode = 24
-        versionName = "2.4-LAN-Fixed"
+        versionCode = 30
+        versionName = "3.0-PRO-MAX"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -20,12 +20,8 @@ android {
     }
 
     buildTypes {
-        release {
-            isMinifyEnabled = false
-        }
-        debug {
-            isMinifyEnabled = false
-        }
+        release { isMinifyEnabled = false }
+        debug { isMinifyEnabled = false }
     }
 
     compileOptions {

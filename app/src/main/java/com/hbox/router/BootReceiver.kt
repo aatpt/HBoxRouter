@@ -13,9 +13,7 @@ class BootReceiver : BroadcastReceiver() {
             action == "com.htc.intent.action.QUICKBOOT_POWERON" ||
             action == Intent.ACTION_MY_PACKAGE_REPLACED
 
-        if (!isBootEvent) return
-        if (!Prefs.getAutoBoot(context)) return
-        if (RouterService.currentState != "stopped") return
+        if (!isBootEvent || !Prefs.getAutoBoot(context) || RouterService.currentState != "stopped") return
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HBoxRouter::BootWake")
@@ -25,17 +23,11 @@ class BootReceiver : BroadcastReceiver() {
             RouterService.startServiceCompat(context, RouterService.ACTION_BOOT_START)
         } catch (_: Exception) {
             try {
-                val launch = Intent(context, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
+                val launch = Intent(context, MainActivity::class.java).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
                 context.startActivity(launch)
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         } finally {
-            try {
-                if (wl?.isHeld == true) wl.release()
-            } catch (_: Exception) {
-            }
+            try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
         }
     }
 }
