@@ -117,9 +117,16 @@ class RouterService : Service() {
                 scope.launch {
                     val apIf = standbyApIf.ifBlank { "wlan0" }
                     val apIp = standbyApIp.ifBlank { "192.168.43.1" }
-                    RootEngine.stopVpnOnly(this@RouterService, apIf, apIp, standbyLanIf) { appendLog(it) }
-                    setState("standby")
-                    updateNotif("وضع الاستعداد (Wi-Fi + لوحة المتصفح 8080 شغالتان)")
+                    if (standbyApIf.isNotBlank() && RootEngine.isHotspotAlive(apIf)) {
+                        RootEngine.stopVpnOnly(this@RouterService, apIf, apIp, standbyLanIf) { appendLog(it) }
+                        setState("standby")
+                        updateNotif("وضع الاستعداد (Wi-Fi + لوحة المتصفح 8080 شغالتان)")
+                    } else {
+                        RootEngine.stopRouter { appendLog(it) }
+                        setState("stopped")
+                        releaseLocks()
+                        ServiceCompat.stopForeground(this@RouterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    }
                 }
             }
 
@@ -175,7 +182,7 @@ class RouterService : Service() {
                     }
                 } else {
                     userStoppedManually = false
-                    startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v5..."))
+                    startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v6..."))
                     acquireLocks()
                     launchWatchdog(fromBoot = false, forceRestartHotspot = true)
                 }
@@ -190,14 +197,14 @@ class RouterService : Service() {
 
             ACTION_BOOT_START -> {
                 userStoppedManually = false
-                startForeground(NOTIF_ID, buildNotification("إقلاع ذاتي PRO MAX v5..."))
+                startForeground(NOTIF_ID, buildNotification("إقلاع ذاتي PRO MAX v6..."))
                 acquireLocks()
                 launchWatchdog(fromBoot = true, forceRestartHotspot = false)
             }
 
             else -> {
                 userStoppedManually = false
-                startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v5..."))
+                startForeground(NOTIF_ID, buildNotification("جاري تشغيل راوتر PRO MAX v6..."))
                 acquireLocks()
                 launchWatchdog(fromBoot = false, forceRestartHotspot = false)
             }
@@ -206,7 +213,7 @@ class RouterService : Service() {
     }
 
     /**
-     * PRO MAX v5 Zero-Drop Boot-Resilient Watchdog:
+     * PRO MAX v6 Zero-Drop Boot-Resilient Watchdog:
      * 1) NEVER gives up if `su` or `WifiService` isn't ready during early boot — keeps retrying cleanly!
      * 2) Starts genuine AP-mode Wi-Fi Hotspot FIRST (disabling Wi-Fi client so STA IP never hijacks it!).
      * 3) Exposes Web Admin (http://hbox.local & :8080) immediately even before LAN cable is ready.
@@ -220,7 +227,7 @@ class RouterService : Service() {
             setState("starting")
 
             if (fromBoot) {
-                appendLog("🚀 إقلاع ذاتي PRO MAX v5 — انتظار استقرار النظام والروت...")
+                appendLog("🚀 إقلاع ذاتي PRO MAX v6 — انتظار استقرار النظام والروت...")
                 // Wait cleanly for Android boot_completed + WifiService before starting SoftAP
                 for (w in 1..25) {
                     val ready = RootEngine.su(
@@ -441,7 +448,7 @@ class RouterService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "HBoxRouter PRO MAX v5", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL_ID, "HBoxRouter PRO MAX v6", NotificationManager.IMPORTANCE_LOW)
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(ch)
         }
@@ -457,7 +464,7 @@ class RouterService : Service() {
         val pi = PendingIntent.getActivity(this, 0, openIntent, flags)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("H-Box Router PRO MAX v5")
+            .setContentTitle("H-Box Router PRO MAX v6")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_stat_router)
             .setOngoing(true)

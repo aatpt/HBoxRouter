@@ -23,7 +23,7 @@ class AutoStartAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                     val pkg = packageName
                     RootEngine.su(
-                        "am start-foreground-service -n $pkg/$pkg.RouterService -a ${RouterService.ACTION_BOOT_START} >/dev/null 2>&1",
+                        "am start-foreground-service --user 0 -n $pkg/$pkg.RouterService -a ${RouterService.ACTION_BOOT_START} >/dev/null 2>&1",
                         6
                     )
                 }

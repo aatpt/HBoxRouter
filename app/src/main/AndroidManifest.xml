@@ -22,7 +22,7 @@
         android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:banner="@mipmap/ic_launcher"
-        android:label="HBoxRouter PRO MAX v5"
+        android:label="HBoxRouter PRO MAX v6"
         android:supportsRtl="true"
         android:theme="@style/Theme.HBoxRouter"
         android:usesCleartextTraffic="true">

@@ -166,6 +166,7 @@ class MainActivity : AppCompatActivity() {
             val action = when (RouterService.currentState) {
                 "stopped" -> RouterService.ACTION_START
                 "standby" -> RouterService.ACTION_HOT_RELOAD
+                "starting" -> RouterService.ACTION_STOP
                 else -> RouterService.ACTION_STOP_VPN_ONLY
             }
             RouterService.startServiceCompat(this@MainActivity, action)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>H-Box Router PRO MAX v5</title>
+<title>H-Box Router PRO MAX v6</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
   html, body {
@@ -14,8 +14,8 @@
   .shell {
     display: flex; flex-direction: column;
     width: 100vw; height: 100vh;
-    padding: 16px 24px;
-    gap: 9px;
+    padding: 14px 22px;
+    gap: 8px;
   }
   .topbar {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -67,7 +67,7 @@
     border: 1px solid rgba(148, 163, 184, 0.22);
     border-radius: 14px; padding: 11px 12px;
     display: flex; flex-direction: column; gap: 7px;
-    min-height: 0; overflow: hidden;
+    min-height: 0; overflow-y: auto; scrollbar-width: thin;
   }
   .card-title {
     font-size: 13px; font-weight: 800; color: #facc15;
@@ -117,6 +117,19 @@
     background: #07090d; border: 1px solid #242834; border-radius: 10px; padding: 8px 9px;
     font-size: 11px; line-height: 1.52; white-space: pre-wrap; word-break: break-word; color: #d4d4d8;
   }
+  @media (max-height: 600px) {
+    .shell { padding: 10px 18px; gap: 6px; }
+    .topbar { padding: 6px 12px; }
+    .brand h1 { font-size: 15px; }
+    .brand small { font-size: 10px; }
+    .web-banner { padding: 5px 12px; font-size: 11px; }
+    .card { padding: 9px 10px; gap: 5px; }
+    input, select, textarea { padding: 5px 7px; font-size: 11.5px; }
+    textarea { height: 54px; }
+    .switch-row { padding: 5px 8px; }
+    .switch-row span { font-size: 11px; }
+    .btn-main, .btn-restart { padding: 8px 6px; font-size: 12px; }
+  }
 </style>
 </head>
 <body>
@@ -126,7 +139,7 @@
     <div class="brand">
       <div id="statusDot" class="dot"></div>
       <div>
-        <h1>H-Box Router <span>PRO MAX v5</span></h1>
+        <h1>H-Box Router <span>PRO MAX v6</span></h1>
         <small>بث 5GHz حقيقي بدون تقطيع • إقلاع ذاتي بدون شاشة • تحكم كامل بالمتصفح • ملفات حيدر عادل</small>
       </div>
     </div>
@@ -250,7 +263,7 @@
           <button class="btn-mini focusable" onclick="clearLog()">مسح</button>
         </div>
       </div>
-      <div id="logBox" class="log-box">H-Box Router PRO MAX v5 جاهز للعمل...</div>
+      <div id="logBox" class="log-box">H-Box Router PRO MAX v6 جاهز للعمل...</div>
     </div>
   </div>
 

@@ -25,7 +25,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 val ss = ServerSocket(port, 32, InetAddress.getByName("0.0.0.0"))
                 ss.reuseAddress = true
                 serverSocket = ss
-                RouterService.appendLog("🌐 لوحة التحكم بالمتصفح (PRO MAX v5) شغالة على المنفذ $port")
+                RouterService.appendLog("🌐 لوحة التحكم بالمتصفح (PRO MAX v6) شغالة على المنفذ $port")
                 while (running) {
                     val client = try {
                         ss.accept()
@@ -123,7 +123,7 @@ class WebAdminServer(private val ctx: Context, private val port: Int = RootEngin
                 val autoBootInfo = RootEngine.getAutoBootStatus(ctx)
                 JSONObject()
                     .put("ok", true)
-                    .put("version", "5.0-PRO-MAX")
+                    .put("version", "6.0-PRO-MAX")
                     .put("serviceState", RouterService.currentState)
                     .put("settings", Prefs.exportAllToJson(ctx))
                     .put("telemetry", telemetry)
