@@ -1467,7 +1467,7 @@ EOF
             return null
         }
 
-        installAutoStartPersistence(ctx, Prefs.getAutoBoot(ctx), log)
+        installAutoStartPersistence(ctx, Prefs.getAutoBoot(ctx), log = log)
 
         val lan = detectAndPrepareLan(Prefs.getAutoLan(ctx), quiet = false, log = log)
         if (lan.ip.isBlank()) {
