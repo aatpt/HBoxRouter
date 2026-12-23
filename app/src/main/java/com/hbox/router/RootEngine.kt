@@ -876,8 +876,8 @@ DAEMON_EOF
         for ((label, cmd) in commands) {
             val res = su(cmd, 12)
             val out = res.output.trim()
-            val hasState14 = out.contains("state: 14", true) || out.contains("failure", true) || out.contains("failed", true)
-            val hasState13 = out.contains("state: 13", true)
+            val hasState14 = out.contains("state: 14", true) || out.contains("failed", true) || (out.contains("failure reason:", true) && !out.contains("failure reason: 0", true))
+            val hasState13 = out.contains("state: 13", true) || out.contains("state: 12", true)
             val errLike = hasState14 ||
                 out.contains("Unknown", true) ||
                 out.contains("Invalid", true) ||
